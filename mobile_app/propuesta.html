@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#071f49">
+    <title>MGA Campo Offline</title>
+    <link rel="stylesheet" href="./propuesta.css">
+    <script src="./propuesta.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <img src="./logo_mga.png" alt="MGA">
+        <div>
+          <h1>MGA Campo</h1>
+          <p id="statusLine">Offline listo</p>
+        </div>
+      </div>
+      <button id="syncBtn" type="button">Sincronizar</button>
+    </header>
+
+    <nav class="tabs" aria-label="Modulos">
+      <button class="tab active" type="button" data-view="metersView">Horometros</button>
+      <button class="tab" type="button" data-view="tiresView">Llantas</button>
+      <button class="tab" type="button" data-view="hosesView">Mangueras</button>
+      <button class="tab" type="button" data-view="oilsView">Aceites</button>
+      <button class="tab" type="button" data-view="partsView">Refacciones</button>
+      <button class="tab" type="button" data-view="queueView">Pendientes</button>
+    </nav>
+
+    <main>
+      <section class="summary-strip">
+        <div><span>Equipo</span><strong id="selectedEco">ST-36</strong></div>
+        <div><span>Pendientes</span><strong id="pendingTotal">0</strong></div>
+        <div><span>Fotos</span><strong id="photoTotal">0</strong></div>
+      </section>
+
+      <section id="metersView" class="view">
+        <form class="panel grid-form" data-kind="horometro">
+          <div class="panel-head">
+            <h2>Captura de horometro</h2>
+            <span>OT / bitacora</span>
+          </div>
+          <label>Fecha<input name="work_date" type="date" required></label>
+          <label>Turno<select name="shift"><option>Turno 1</option><option>Turno 2</option><option>General</option></select></label>
+          <label class="wide">Equipo<select name="equipment_code" class="equipment-select"></select></label>
+          <label>Componente<select name="component"><option>MOTOR</option><option>DIESEL</option><option>HIDRAULICO</option><option>PERFORADORA</option><option>ELECTRICO</option></select></label>
+          <label>Estado<select name="status"><option>Disponible</option><option>No disponible</option><option>En proceso</option><option>Reparacion</option></select></label>
+          <label>HI<input name="hi" type="number" inputmode="decimal" step="0.1" placeholder="8909.4"></label>
+          <label>HF<input name="hf" type="number" inputmode="decimal" step="0.1" placeholder="8921.0"></label>
+          <label>MP h<input name="mp_hours" type="number" inputmode="decimal" step="0.1" value="0"></label>
+          <label>MC h<input name="mc_hours" type="number" inputmode="decimal" step="0.1" value="0"></label>
+          <label class="wide">Falla / observacion<textarea name="details" rows="3" placeholder="Fuga, alarma, revision, trabajo ejecutado"></textarea></label>
+          <label class="wide file-input">Foto<input name="photos" type="file" accept="image/*" capture="environment"></label>
+          <button class="primary wide" type="submit">Guardar horometro</button>
+        </form>
+      </section>
+
+      <section id="tiresView" class="view hidden">
+        <form class="panel grid-form" data-kind="llanta">
+          <div class="panel-head">
+            <h2>Revision de llantas</h2>
+            <span>Foto obligatoria</span>
+          </div>
+          <label>Fecha<input name="work_date" type="date" required></label>
+          <label>Equipo<select name="equipment_code" class="equipment-select"></select></label>
+          <div class="wide repeat-section" data-repeat="tires">
+            <div class="connection-head">
+              <h3>Llantas del equipo</h3>
+              <span>4 a 6 posiciones</span>
+            </div>
+            <div class="tire-row repeat-row" data-index="1">
+              <label>Posicion<select name="tire_1_position"><option>Del. Izq.</option><option>Del. Der.</option><option>Tras. Izq.</option><option>Tras. Der.</option><option>Int. Izq.</option><option>Int. Der.</option></select></label>
+              <label>Codigo<input name="tire_1_code" placeholder="LL-ST36-01"></label>
+              <label>PSI<input name="tire_1_pressure" type="number" inputmode="decimal" step="1" placeholder="95"></label>
+              <label>Piso mm<input name="tire_1_tread" type="number" inputmode="decimal" step="0.1" placeholder="38"></label>
+              <label>Estado<select name="tire_1_condition"><option>OK</option><option>Proxima</option><option>Critica</option><option>Reparacion</option><option>Baja</option></select></label>
+              <label>Accion<select name="tire_1_action"><option>Seguimiento</option><option>Rotar</option><option>Reparar</option><option>Cambiar</option></select></label>
+            </div>
+            <div class="tire-row repeat-row" data-index="2">
+              <label>Posicion<select name="tire_2_position"><option>Del. Der.</option><option>Del. Izq.</option><option>Tras. Izq.</option><option>Tras. Der.</option><option>Int. Izq.</option><option>Int. Der.</option></select></label>
+              <label>Codigo<input name="tire_2_code" placeholder="LL-ST36-02"></label>
+              <label>PSI<input name="tire_2_pressure" type="number" inputmode="decimal" step="1" placeholder="95"></label>
+              <label>Piso mm<input name="tire_2_tread" type="number" inputmode="decimal" step="0.1" placeholder="38"></label>
+              <label>Estado<select name="tire_2_condition"><option>OK</option><option>Proxima</option><option>Critica</option><option>Reparacion</option><option>Baja</option></select></label>
+              <label>Accion<select name="tire_2_action"><option>Seguimiento</option><option>Rotar</option><option>Reparar</option><option>Cambiar</option></select></label>
+            </div>
+            <div class="tire-row repeat-row" data-index="3">
+              <label>Posicion<select name="tire_3_position"><option>Tras. Izq.</option><option>Del. Izq.</option><option>Del. Der.</option><option>Tras. Der.</option><option>Int. Izq.</option><option>Int. Der.</option></select></label>
+              <label>Codigo<input name="tire_3_code" placeholder="LL-ST36-03"></label>
+              <label>PSI<input name="tire_3_pressure" type="number" inputmode="decimal" step="1" placeholder="95"></label>
+              <label>Piso mm<input name="tire_3_tread" type="number" inputmode="decimal" step="0.1" placeholder="38"></label>
+              <label>Estado<select name="tire_3_condition"><option>OK</option><option>Proxima</option><option>Critica</option><option>Reparacion</option><option>Baja</option></select></label>
+              <label>Accion<select name="tire_3_action"><option>Seguimiento</option><option>Rotar</option><option>Reparar</option><option>Cambiar</option></select></label>
+            </div>
+            <div class="tire-row repeat-row" data-index="4">
+              <label>Posicion<select name="tire_4_position"><option>Tras. Der.</option><option>Del. Izq.</option><option>Del. Der.</option><option>Tras. Izq.</option><option>Int. Izq.</option><option>Int. Der.</option></select></label>
+              <label>Codigo<input name="tire_4_code" placeholder="LL-ST36-04"></label>
+              <label>PSI<input name="tire_4_pressure" type="number" inputmode="decimal" step="1" placeholder="95"></label>
+              <label>Piso mm<input name="tire_4_tread" type="number" inputmode="decimal" step="0.1" placeholder="38"></label>
+              <label>Estado<select name="tire_4_condition"><option>OK</option><option>Proxima</option><option>Critica</option><option>Reparacion</option><option>Baja</option></select></label>
+              <label>Accion<select name="tire_4_action"><option>Seguimiento</option><option>Rotar</option><option>Reparar</option><option>Cambiar</option></select></label>
+            </div>
+            <div class="tire-row repeat-row optional" data-index="5">
+              <label>Posicion<select name="tire_5_position"><option>Int. Izq.</option><option>Int. Der.</option><option>Del. Izq.</option><option>Del. Der.</option><option>Tras. Izq.</option><option>Tras. Der.</option></select></label>
+              <label>Codigo<input name="tire_5_code" placeholder="Opcional"></label>
+              <label>PSI<input name="tire_5_pressure" type="number" inputmode="decimal" step="1"></label>
+              <label>Piso mm<input name="tire_5_tread" type="number" inputmode="decimal" step="0.1"></label>
+              <label>Estado<select name="tire_5_condition"><option>OK</option><option>Proxima</option><option>Critica</option><option>Reparacion</option><option>Baja</option></select></label>
+              <label>Accion<select name="tire_5_action"><option>Seguimiento</option><option>Rotar</option><option>Reparar</option><option>Cambiar</option></select></label>
+            </div>
+            <div class="tire-row repeat-row optional" data-index="6">
+              <label>Posicion<select name="tire_6_position"><option>Int. Der.</option><option>Int. Izq.</option><option>Del. Izq.</option><option>Del. Der.</option><option>Tras. Izq.</option><option>Tras. Der.</option></select></label>
+              <label>Codigo<input name="tire_6_code" placeholder="Opcional"></label>
+              <label>PSI<input name="tire_6_pressure" type="number" inputmode="decimal" step="1"></label>
+              <label>Piso mm<input name="tire_6_tread" type="number" inputmode="decimal" step="0.1"></label>
+              <label>Estado<select name="tire_6_condition"><option>OK</option><option>Proxima</option><option>Critica</option><option>Reparacion</option><option>Baja</option></select></label>
+              <label>Accion<select name="tire_6_action"><option>Seguimiento</option><option>Rotar</option><option>Reparar</option><option>Cambiar</option></select></label>
+            </div>
+          </div>
+          <label class="wide">Comentario<textarea name="details" rows="3" placeholder="Corte lateral, desgaste irregular, revisar valvula"></textarea></label>
+          <label class="wide file-input">Foto<input name="photos" type="file" accept="image/*" capture="environment"></label>
+          <button class="primary wide" type="submit">Guardar llanta</button>
+        </form>
+      </section>
+
+      <section id="hosesView" class="view hidden">
+        <form class="panel grid-form" data-kind="manguera">
+          <div class="panel-head">
+            <h2>Registro de mangueras hidraulicas</h2>
+            <span>Varias por equipo</span>
+          </div>
+          <label>Fecha<input name="work_date" type="date" required></label>
+          <label>Equipo<select name="equipment_code" class="equipment-select"></select></label>
+          <label>Sistema<select name="system"><option>Hidraulico implementos</option><option>Direccion</option><option>Transmision</option><option>Frenos</option><option>Perforacion</option><option>Lubricacion</option></select></label>
+          <label>Ubicacion<input name="location" placeholder="Bomba, cilindro boom, giro, levante"></label>
+          <div class="wide repeat-section" data-repeat="hoses">
+            <div class="connection-head">
+              <h3>Mangueras del equipo</h3>
+              <span>Boton + para agregar otra</span>
+            </div>
+            <div id="hoseRows" class="dynamic-rows">
+              <div class="repeat-row hose-row" data-index="1">
+                <label>Tipo conexion<select name="hose_1_connection_type"><option>JIC hembra</option><option>JIC macho</option><option>ORFS hembra</option><option>ORFS macho</option><option>BSP hembra</option><option>BSP macho</option><option>NPT macho</option><option>Brida SAE</option><option>Banjo</option><option>Otro</option></select></label>
+                <label>No. conexion<input name="hose_1_connection_number" placeholder="3/4 JIC, #12, M22"></label>
+                <label>Longitud m<input name="hose_1_length" type="number" inputmode="decimal" step="0.1" placeholder="1.8"></label>
+                <label>Tipo malla<select name="hose_1_layers"><option>2 mallas</option><option>4 mallas</option></select></label>
+              </div>
+            </div>
+            <button id="addHoseBtn" class="add-row-button" type="button">+ Agregar otra manguera</button>
+          </div>
+          <label class="wide">Observacion<textarea name="details" rows="3" placeholder="Comentario general de ubicacion, falla o trabajo realizado"></textarea></label>
+          <label class="wide file-input">Foto<input name="photos" type="file" accept="image/*" capture="environment"></label>
+          <button class="primary wide" type="submit">Guardar mangueras</button>
+        </form>
+      </section>
+
+      <section id="oilsView" class="view hidden">
+        <form class="panel grid-form" data-kind="aceite">
+          <div class="panel-head">
+            <h2>Consumo de aceites</h2>
+            <span>KPI semanal</span>
+          </div>
+          <label>Fecha<input name="work_date" type="date" required></label>
+          <label>Equipo<select name="equipment_code" class="equipment-select"></select></label>
+          <div class="wide repeat-section" data-repeat="oils">
+            <div class="connection-head">
+              <h3>Aceites aplicados</h3>
+              <span>Boton + para agregar otro</span>
+            </div>
+            <div id="oilRows" class="dynamic-rows">
+              <div class="repeat-row oil-row" data-index="1">
+                <label>Lubricante<select name="oil_1_lubricant"><option>Motor 15W40</option><option>HCO ISO 68</option><option>SAE 30</option><option>SAE 50</option><option>85W140</option><option>Refrigerante</option></select></label>
+                <label>Litros<input name="oil_1_liters" type="number" inputmode="decimal" step="0.1" placeholder="5"></label>
+                <label>Componente<input name="oil_1_component" placeholder="Motor"></label>
+                <label>Motivo<select name="oil_1_reason"><option>Relleno operativo</option><option>Servicio preventivo</option><option>Fuga corregida</option><option>Cambio componente</option></select></label>
+              </div>
+            </div>
+            <button id="addOilBtn" class="add-row-button" type="button">+ Agregar otro aceite</button>
+          </div>
+          <label class="wide">Observacion<textarea name="details" rows="3" placeholder="Nivel bajo, fuga en manguera, cambio de filtro"></textarea></label>
+          <button class="primary wide" type="submit">Guardar aceite</button>
+        </form>
+      </section>
+
+      <section id="partsView" class="view hidden">
+        <form class="panel grid-form" data-kind="refaccion">
+          <div class="panel-head">
+            <h2>Refacciones para requisicion</h2>
+            <span>Por equipo</span>
+          </div>
+          <label>Fecha<input name="work_date" type="date" required></label>
+          <label>Equipo<select name="equipment_code" class="equipment-select"></select></label>
+          <label>Prioridad<select name="priority"><option>Normal</option><option>Alta</option><option>Urgente</option></select></label>
+          <label>Area<select name="area"><option>Mantenimiento</option><option>Almacen</option><option>Operacion</option></select></label>
+          <div class="wide part-lookup">
+            <div class="connection-head">
+              <h3>Consulta Clave / Producto</h3>
+              <span>Catalogo offline</span>
+            </div>
+            <label class="wide">Buscar refaccion<input id="partLookupSearch" placeholder="Clave, producto, filtro, manguera, descripcion"></label>
+            <div id="partLookupResults" class="lookup-results"></div>
+          </div>
+          <div class="wide repeat-section" data-repeat="parts">
+            <div class="connection-head">
+              <h3>Partidas para requisicion</h3>
+              <span>Varios numeros de parte</span>
+            </div>
+            <div class="repeat-row part-row">
+              <label>No. parte<input name="part_1_number" placeholder="P550935"></label>
+              <label>Cantidad<input name="part_1_quantity" type="number" inputmode="decimal" step="1" value="1"></label>
+              <label>Unidad<select name="part_1_unit"><option>PZA</option><option>JGO</option><option>L</option><option>M</option></select></label>
+              <label>Descripcion<input name="part_1_description" placeholder="Filtro de aceite motor"></label>
+            </div>
+            <div class="repeat-row part-row">
+              <label>No. parte<input name="part_2_number" placeholder="P551808"></label>
+              <label>Cantidad<input name="part_2_quantity" type="number" inputmode="decimal" step="1" value="1"></label>
+              <label>Unidad<select name="part_2_unit"><option>PZA</option><option>JGO</option><option>L</option><option>M</option></select></label>
+              <label>Descripcion<input name="part_2_description" placeholder="Filtro hidraulico"></label>
+            </div>
+            <div class="repeat-row part-row optional">
+              <label>No. parte<input name="part_3_number" placeholder="Opcional"></label>
+              <label>Cantidad<input name="part_3_quantity" type="number" inputmode="decimal" step="1"></label>
+              <label>Unidad<select name="part_3_unit"><option>PZA</option><option>JGO</option><option>L</option><option>M</option></select></label>
+              <label>Descripcion<input name="part_3_description" placeholder="Manguera, reten, sensor"></label>
+            </div>
+          </div>
+          <label class="wide">Justificacion<textarea name="details" rows="3" placeholder="Preventivo proximo, falla encontrada, faltante en almacen"></textarea></label>
+          <button class="primary wide" type="submit">Agregar a requisicion</button>
+        </form>
+      </section>
+
+      <section id="queueView" class="view hidden">
+        <section class="panel">
+          <div class="panel-head">
+            <h2>Cola offline</h2>
+            <span id="queueBreakdown">0 registros</span>
+          </div>
+          <div id="queueList" class="queue-list"></div>
+        </section>
+      </section>
+    </main>
+  </body>
+</html>

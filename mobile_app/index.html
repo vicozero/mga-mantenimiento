@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#071f49">
+    <title>MGA Captura Movil</title>
+    <link rel="icon" href="./logo_mga.png">
+    <link rel="manifest" href="./manifest.json">
+    <link rel="stylesheet" href="./styles.css?v=23">
+    <script src="./app.js?v=23" defer></script>
+  </head>
+  <body>
+    <section id="mechanicGate" class="access-overlay" role="dialog" aria-modal="true" aria-labelledby="mechanicGateTitle">
+      <form id="mechanicGateForm" class="access-card">
+        <img src="./logo_mga.png" alt="MGA">
+        <span class="eyebrow">Acceso de campo</span>
+        <h2 id="mechanicGateTitle">Nombre del mecanico</h2>
+        <p>Captura tu nombre para entrar a la app. Este nombre quedara registrado automaticamente en todos los modulos.</p>
+        <label>Nombre completo<input id="mechanicAccessName" autocomplete="name" placeholder="Ej. Juan Perez" required></label>
+        <button class="primary" type="submit">Entrar a la app</button>
+        <p class="access-note">El supervisor se captura manualmente en cada registro.</p>
+      </form>
+    </section>
+
+    <header class="topbar">
+      <div class="brand">
+        <img src="./logo_mga.png" alt="MGA">
+        <div>
+          <h1>MGA Campo</h1>
+          <p id="statusLine">Offline listo</p>
+        </div>
+      </div>
+      <button id="syncBtn" class="sync-button" type="button"><span class="sync-mark" aria-hidden="true"></span> Sincronizar</button>
+    </header>
+
+    <nav class="tabs" aria-label="Modulos">
+      <button class="tab active" type="button" data-view="metersView"><span class="tab-glyph" aria-hidden="true">H</span><span>Horometros</span></button>
+      <button class="tab" type="button" data-view="hosesView"><span class="tab-glyph" aria-hidden="true">M</span><span>Mangueras</span></button>
+      <button class="tab" type="button" data-view="oilsView"><span class="tab-glyph" aria-hidden="true">A</span><span>Aceites</span></button>
+      <button class="tab" type="button" data-view="queueView"><span class="tab-glyph" aria-hidden="true">P</span><span>Pendientes</span></button>
+    </nav>
+
+    <main>
+      <section class="ops-hero" aria-label="Estado operativo">
+        <div class="hero-copy">
+          <span class="eyebrow">MGA mantenimiento</span>
+          <h2>Captura de campo</h2>
+          <div class="hero-chips" aria-label="Resumen">
+            <span id="heroEco">ST-36</span>
+            <span id="heroSyncState">Nube</span>
+            <span id="heroPending">0 pendientes</span>
+          </div>
+        </div>
+        <div class="hero-visual" aria-hidden="true"></div>
+      </section>
+
+      <section class="summary-strip">
+        <div class="metric-card"><span>Equipo</span><strong id="selectedEco">ST-36</strong></div>
+        <div class="metric-card mechanic-card"><span>Mecanico</span><strong id="activeMechanicLabel">Sin acceso</strong><button id="changeMechanicBtn" class="text-button" type="button">Cambiar</button></div>
+        <div class="metric-card"><span>Pendientes</span><strong id="pendingTotal">0</strong></div>
+        <div class="metric-card"><span>Fotos</span><strong id="photoTotal">0</strong></div>
+      </section>
+
+      <section id="metersView" class="view">
+        <form class="panel grid-form" data-kind="horometro">
+          <div class="panel-head">
+            <h2>Captura de horometro</h2>
+            <span>OT / bitacora</span>
+          </div>
+          <label>Fecha<input name="work_date" type="date" required></label>
+          <label>Turno<select name="shift"><option>Turno 1</option><option>Turno 2</option><option>General</option></select></label>
+          <label>Supervisor<input name="supervisor" placeholder="Supervisor" required></label>
+          <label>Mecanico<input name="mechanic" placeholder="Mecanico" required></label>
+          <label class="wide">Equipo<select name="equipment_code" class="equipment-select" required></select></label>
+          <label>Componente<select name="component"><option>MOTOR</option><option>DIESEL</option><option>HIDRAULICO</option><option>PERFORADORA</option><option>ELECTRICO</option></select></label>
+          <label>Estado<select name="status"><option>Disponible</option><option>No disponible</option><option>En proceso</option><option>Reparacion</option></select></label>
+          <label>HI<input name="hi" type="number" inputmode="decimal" step="0.1" placeholder="8909.4"></label>
+          <label>HF<input name="hf" type="number" inputmode="decimal" step="0.1" placeholder="8921.0"></label>
+          <label>MP h<input name="mp_hours" type="number" inputmode="decimal" step="0.1" value="0"></label>
+          <label>MC h<input name="mc_hours" type="number" inputmode="decimal" step="0.1" value="0"></label>
+          <label class="wide">Falla / observacion<textarea name="details" rows="3" placeholder="Fuga, alarma, revision, trabajo ejecutado"></textarea></label>
+          <label class="wide file-input">Foto<input name="photos" type="file" accept="image/*" capture="environment"></label>
+          <button class="primary wide" type="submit">Guardar horometro</button>
+        </form>
+      </section>
+
+      <section id="hosesView" class="view hidden">
+        <form class="panel grid-form" data-kind="manguera">
+          <div class="panel-head">
+            <h2>Registro de mangueras hidraulicas</h2>
+            <span>Varias por equipo</span>
+          </div>
+          <label>Fecha<input name="work_date" type="date" required></label>
+          <label>Equipo<select name="equipment_code" class="equipment-select" required></select></label>
+          <label>Supervisor<input name="supervisor" placeholder="Supervisor" required></label>
+          <label>Mecanico<input name="mechanic" placeholder="Mecanico" required></label>
+          <label>Sistema<select name="system" required><option>Hidraulico implementos</option><option>Direccion</option><option>Transmision</option><option>Frenos</option><option>Perforacion</option><option>Lubricacion</option><option>Motor</option><option>Enfriamiento</option><option>Electrico</option></select></label>
+          <label>Tipo trabajo<select name="work_type"><option>Correctivo</option><option>Preventivo</option><option>Programado</option><option>Inspeccion</option></select></label>
+          <label>Motivo<select name="failure_reason"><option>Fuga</option><option>Rotura</option><option>Desgaste</option><option>Preventivo</option><option>Mala instalacion</option><option>Golpe</option><option>Otro</option></select></label>
+          <label>Horometro cambio (consulta)<input name="meter" type="number" inputmode="decimal" step="0.1" placeholder="8921.0"></label>
+          <label>Horas paro<input name="downtime_hours" type="number" inputmode="decimal" step="0.1" value="0"></label>
+          <label>Ubicacion<input name="location" placeholder="Bomba, cilindro boom, giro, levante" required></label>
+          <div class="wide repeat-section" data-repeat="hoses">
+            <div class="connection-head">
+              <h3>Mangueras del equipo</h3>
+              <span>Boton + para agregar otra</span>
+            </div>
+            <div id="hoseRows" class="dynamic-rows">
+              <div class="repeat-row hose-row" data-index="1">
+                <label>Tipo conexion<select name="hose_1_connection_type"><option>JIC hembra</option><option>JIC macho</option><option>ORFS hembra</option><option>ORFS macho</option><option>BSP hembra</option><option>BSP macho</option><option>NPT macho</option><option>Brida SAE</option><option>Banjo</option><option>Otro</option></select></label>
+                <label>No. conexion<input name="hose_1_connection_number" placeholder="3/4 JIC, #12, M22"></label>
+                <label>Longitud m<input name="hose_1_length" type="number" inputmode="decimal" step="0.1" placeholder="1.8"></label>
+                <label>Tipo malla<select name="hose_1_layers"><option>2 mallas</option><option>4 mallas</option></select></label>
+              </div>
+            </div>
+            <button id="addHoseBtn" class="add-row-button" type="button">+ Agregar otra manguera</button>
+          </div>
+          <label class="wide">Observacion<textarea name="details" rows="3" placeholder="Comentario general de ubicacion, falla o trabajo realizado"></textarea></label>
+          <label class="wide file-input">Foto<input name="photos" type="file" accept="image/*" capture="environment"></label>
+          <button class="primary wide" type="submit">Guardar mangueras</button>
+        </form>
+        <section class="panel hose-kpi-panel">
+          <div class="panel-head">
+            <h2>KPI mangueras</h2>
+            <span id="hoseKpiRangeLabel">Periodo actual</span>
+          </div>
+          <div class="kpi-filters">
+            <label>Equipo<select id="hoseKpiEquipment"></select></label>
+            <label>Desde<input id="hoseKpiStart" type="date"></label>
+            <label>Hasta<input id="hoseKpiEnd" type="date"></label>
+            <label>Sistema<select id="hoseKpiSystem"><option value="">Todos</option><option>Hidraulico implementos</option><option>Direccion</option><option>Transmision</option><option>Frenos</option><option>Perforacion</option><option>Lubricacion</option><option>Motor</option><option>Enfriamiento</option><option>Electrico</option></select></label>
+            <label>Tipo<select id="hoseKpiType"><option value="">Todos</option><option>Correctivo</option><option>Preventivo</option><option>Programado</option><option>Inspeccion</option></select></label>
+            <button id="refreshHoseKpiBtn" class="secondary" type="button">Actualizar KPI</button>
+          </div>
+          <div class="kpi-cards">
+            <div class="kpi-card"><span>Mangueras</span><strong id="hoseKpiCount">0</strong></div>
+            <div class="kpi-card"><span>Metros</span><strong id="hoseKpiMeters">0.0</strong></div>
+            <div class="kpi-card"><span>Correctivo</span><strong id="hoseKpiCorrective">0%</strong></div>
+            <div class="kpi-card"><span>Paro h</span><strong id="hoseKpiDowntime">0.0</strong></div>
+            <div class="kpi-card"><span>Mang. / 100h</span><strong id="hoseKpiPer100h">0.0</strong></div>
+            <div class="kpi-card"><span>Metros / 100h</span><strong id="hoseKpiMetersPer100h">0.0</strong></div>
+          </div>
+          <div class="kpi-split">
+            <div>
+              <h3>Consumo por sistema</h3>
+              <div id="hoseSystemBreakdown" class="breakdown-list"></div>
+            </div>
+            <div>
+              <h3>Consumo por malla</h3>
+              <div id="hoseLayerBreakdown" class="breakdown-list"></div>
+            </div>
+          </div>
+          <div class="hose-history-head">
+            <h3>Historial del equipo</h3>
+            <span id="hoseKpiRowsLabel">0 registros</span>
+          </div>
+          <div id="hoseKpiHistory" class="kpi-history"></div>
+        </section>
+      </section>
+
+      <section id="oilsView" class="view hidden">
+        <form class="panel grid-form" data-kind="aceite">
+          <div class="panel-head">
+            <h2>Consumo de aceites</h2>
+            <span>KPI semanal</span>
+          </div>
+          <label>Fecha<input name="work_date" type="date" required></label>
+          <label>Equipo<select name="equipment_code" class="equipment-select" required></select></label>
+          <label>Supervisor<input name="supervisor" placeholder="Supervisor" required></label>
+          <label>Mecanico<input name="mechanic" placeholder="Mecanico" required></label>
+          <div class="wide repeat-section" data-repeat="oils">
+            <div class="connection-head">
+              <h3>Aceites aplicados</h3>
+              <span>Boton + para agregar otro</span>
+            </div>
+            <div id="oilRows" class="dynamic-rows">
+              <div class="repeat-row oil-row" data-index="1">
+                <label>Lubricante<select name="oil_1_lubricant"><option>Motor 15W40</option><option>HCO ISO 68</option><option>SAE 30</option><option>SAE 50</option><option>85W140</option><option>ALMO</option><option>Refrigerante</option></select></label>
+                <label>Litros<input name="oil_1_liters" type="number" inputmode="decimal" step="0.1" placeholder="5"></label>
+                <label>Componente<input name="oil_1_component" placeholder="Motor"></label>
+                <label>Motivo<select name="oil_1_reason"><option>Relleno operativo</option><option>Servicio preventivo</option><option>Fuga corregida</option><option>Cambio componente</option></select></label>
+              </div>
+            </div>
+            <button id="addOilBtn" class="add-row-button" type="button">+ Agregar otro aceite</button>
+          </div>
+          <label class="wide">Observacion<textarea name="details" rows="3" placeholder="Nivel bajo, fuga en manguera, cambio de filtro"></textarea></label>
+          <button class="primary wide" type="submit">Guardar aceite</button>
+        </form>
+      </section>
+
+      <section id="queueView" class="view hidden">
+        <section class="panel">
+          <div class="panel-head">
+            <h2>Cola offline</h2>
+            <span id="queueBreakdown">0 registros</span>
+          </div>
+          <div class="cloud-tools">
+            <label>Mecanico activo<input id="userName" autocomplete="name" placeholder="Nombre del mecanico" readonly></label>
+            <button id="changeMechanicQueueBtn" class="secondary" type="button">Cambiar mecanico</button>
+            <input id="serverUrl" type="hidden">
+            <button id="refreshSentBtn" class="secondary" type="button">Actualizar estado</button>
+          </div>
+          <div id="queueList" class="queue-list"></div>
+          <div class="panel-head sent-head">
+            <h2>Enviadas a nube</h2>
+            <span id="sentBreakdown">0 registros</span>
+          </div>
+          <div id="sentList" class="queue-list"></div>
+        </section>
+      </section>
+    </main>
+  </body>
+</html>
