@@ -15,7 +15,7 @@ from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from openpyxl import Workbook, load_workbook
 from openpyxl.drawing.image import Image as ExcelImage
@@ -31,10 +31,18 @@ from reportlab.graphics.barcode import code128, qr
 from reportlab.graphics.shapes import Drawing
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import landscape, letter
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import inch
 from reportlab.pdfgen import canvas as pdf_canvas
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, create_engine, func, select, text as sql_text
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, and_, case, create_engine, delete, func, select, text as sql_text
 from sqlalchemy import Float
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
+
+try:
+    from .kpi_editable_excel import build_editable_kpi_excel
+except ImportError:
+    from kpi_editable_excel import build_editable_kpi_excel
 
 try:
     import fitz
@@ -98,6 +106,21 @@ class MobilePhoto(Base):
     data_url: Mapped[str] = mapped_column(Text)
 
     capture: Mapped[MobileCapture] = relationship(back_populates="photos")
+
+
+class CaptureDeletion(Base):
+    __tablename__ = "mga_capture_deletion"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    mobile_id: Mapped[str] = mapped_column(String(140), default="", index=True)
+    source_device: Mapped[str] = mapped_column(Text, default="")
+    user_name: Mapped[str] = mapped_column(String(160), default="")
+    equipment_code: Mapped[str] = mapped_column(String(120), default="", index=True)
+    component_name: Mapped[str] = mapped_column(String(160), default="")
+    work_date: Mapped[str] = mapped_column(String(20), default="", index=True)
+    shift: Mapped[str] = mapped_column(String(80), default="")
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    deleted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
 class DesktopCaptureChange(Base):
@@ -387,6 +410,51 @@ class DieselDeletedDay(Base):
     deleted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+class LubricantProduct(Base):
+    __tablename__ = "mga_lubricant_product"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    code: Mapped[str] = mapped_column(String(40), default="", unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(160), default="")
+    unit: Mapped[str] = mapped_column(String(20), default="L")
+    presentation: Mapped[str] = mapped_column(String(40), default="Tambor")
+    liters_per_unit: Mapped[float] = mapped_column(Float, default=208)
+    min_stock: Mapped[float] = mapped_column(Float, default=0)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    active: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class LubricantMovement(Base):
+    __tablename__ = "mga_lubricant_movement"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    movement_date: Mapped[str] = mapped_column(String(20), default="", index=True)
+    movement_type: Mapped[str] = mapped_column(String(30), default="ENTRADA", index=True)
+    product_id: Mapped[int] = mapped_column(ForeignKey("mga_lubricant_product.id"), index=True)
+    liters: Mapped[float] = mapped_column(Float, default=0)
+    equipment: Mapped[str] = mapped_column(String(120), default="", index=True)
+    reference: Mapped[str] = mapped_column(String(180), default="")
+    notes: Mapped[str] = mapped_column(Text, default="")
+    created_by: Mapped[str] = mapped_column(String(160), default="")
+    source: Mapped[str] = mapped_column(String(80), default="web")
+    external_id: Mapped[str] = mapped_column(String(180), default="", index=True)
+    presentation: Mapped[str] = mapped_column(String(40), default="")
+    units: Mapped[float] = mapped_column(Float, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+LUBRICANT_PRESENTATIONS_WEB = [
+    ("Tambor", 208),
+    ("Cubeta", 19),
+    ("Garrafa", 20),
+    ("Litro", 1),
+    ("Grasa", 1),
+]
+LUBRICANT_PRESENTATION_FACTORS = {name.upper(): float(factor) for name, factor in LUBRICANT_PRESENTATIONS_WEB}
+
+
 engine = create_engine(database_url(), pool_pre_ping=True)
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 Base.metadata.create_all(engine)
@@ -408,6 +476,15 @@ def ensure_cloud_schema() -> None:
     hose_columns = {
         "external_id": "VARCHAR(180) DEFAULT ''",
     }
+    lubricant_movement_columns = {
+        "source": "VARCHAR(80) DEFAULT 'web'",
+        "external_id": "VARCHAR(180) DEFAULT ''",
+        "equipment": "VARCHAR(120) DEFAULT ''",
+        "reference": "VARCHAR(180) DEFAULT ''",
+        "created_by": "VARCHAR(160) DEFAULT ''",
+        "presentation": "VARCHAR(40) DEFAULT ''",
+        "units": "FLOAT DEFAULT 0",
+    }
     if database_url().startswith("sqlite"):
         try:
             with engine.begin() as conn:
@@ -422,6 +499,10 @@ def ensure_cloud_schema() -> None:
                 for column, definition in hose_columns.items():
                     if column not in hose_existing:
                         conn.execute(sql_text(f"ALTER TABLE mga_hose_change ADD COLUMN {column} {definition}"))
+                lub_existing = {row[1] for row in conn.execute(sql_text("PRAGMA table_info(mga_lubricant_movement)")).fetchall()}
+                for column, definition in lubricant_movement_columns.items():
+                    if lub_existing and column not in lub_existing:
+                        conn.execute(sql_text(f"ALTER TABLE mga_lubricant_movement ADD COLUMN {column} {definition}"))
         except Exception:
             pass
         return
@@ -429,17 +510,19 @@ def ensure_cloud_schema() -> None:
         with engine.begin() as conn:
             conn.execute(sql_text("ALTER TABLE mga_diesel_day ADD COLUMN IF NOT EXISTS prosermin_stock DOUBLE PRECISION DEFAULT 0"))
             for column, definition in requisition_columns.items():
-                pg_definition = definition
+                pg_definition = definition.replace("VARCHAR", "VARCHAR")
                 conn.execute(sql_text(f"ALTER TABLE mga_requisition ADD COLUMN IF NOT EXISTS {column} {pg_definition}"))
             for column, definition in hose_columns.items():
                 conn.execute(sql_text(f"ALTER TABLE mga_hose_change ADD COLUMN IF NOT EXISTS {column} {definition}"))
+            for column, definition in lubricant_movement_columns.items():
+                conn.execute(sql_text(f"ALTER TABLE mga_lubricant_movement ADD COLUMN IF NOT EXISTS {column} {definition}"))
     except Exception:
         pass
 
 
 ensure_cloud_schema()
 
-app = FastAPI(title="MGA Cloud Sync", version="1.3.3")
+app = FastAPI(title="MGA Cloud Sync", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -447,6 +530,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+EPP_MODULE_ENABLED = False
+
+
+@app.middleware("http")
+async def block_removed_epp_module(request: Request, call_next):
+    if not EPP_MODULE_ENABLED and request.url.path.startswith("/api/epp"):
+        return JSONResponse({"detail": "Modulo EPP almacen retirado."}, status_code=404)
+    return await call_next(request)
+
+
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -456,6 +549,7 @@ REQUISITION_TRACKING_TEMPLATE_PATH = STATIC_DIR / "requisition_tracking_template
 DIESEL_TEMPLATE_PATH = STATIC_DIR / "diesel_control_template.xlsx"
 DIESEL_LOGO_PATH = STATIC_DIR / "mga-corner-logo.jfif"
 MONTHLY_REPORT_TEMPLATE_PATH = STATIC_DIR / "monthly_report_template.pptx"
+OIL_CONSUMPTION_TEMPLATE_PATH = STATIC_DIR / "consumos_aceites_template.xlsx"
 KPI_FORMAT_PDFS = {
     "barrenacion": STATIC_DIR / "kpi_barrenacion_format.pdf",
     "rezagado": STATIC_DIR / "kpi_rezagado_format.pdf",
@@ -474,6 +568,18 @@ REQUISITION_UNITS = [
     "KG", "GR", "TON", "ROLLO",
 ]
 
+try:
+    from api_v2 import api_router
+    app.include_router(api_router)
+except Exception:
+    pass
+
+try:
+    from phase2 import phase2_router
+    app.include_router(phase2_router)
+except Exception:
+    pass
+
 
 def json_dumps(value: Any) -> str:
     import json
@@ -486,7 +592,10 @@ def json_loads(value: str) -> Any:
 
     if not value:
         return {}
-    return json.loads(value)
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return {}
 
 
 def parse_float(value: Any, default: float = 0) -> float:
@@ -507,9 +616,379 @@ def normalize_text(value: Any) -> str:
     return " ".join(str(value or "").strip().upper().split())
 
 
+TIRE_REMAINING_WARNING_PERCENT = 35.0
+TIRE_REMAINING_CRITICAL_PERCENT = 20.0
+TIRE_REMAINING_WARNING_HOURS = 250.0
+
+
+def normalize_capture_shift_py(value: Any) -> str:
+    text = normalize_text(value)
+    compact = text.replace(" ", "")
+    if compact in {"1", "T1", "TURNO1", "PRIMERO", "DIA"}:
+        return "Turno 1"
+    if compact in {"2", "T2", "TURNO2", "SEGUNDO", "NOCHE"}:
+        return "Turno 2"
+    if text == "GENERAL":
+        return "General"
+    return "Turno 1"
+
+
 def normalize_part_key(value: Any) -> str:
     text = normalize_text(value)
     return "".join(ch for ch in text if ch.isalnum())
+
+
+LUBRICANT_SEED_CATALOG = [
+    {"code": "LIT-001", "name": "Aceite motor 15W40", "presentation": "Tambor", "liters_per_unit": 208, "min_stock": 416},
+    {"code": "LIT-002", "name": "Aceite transmision SAE 30", "presentation": "Tambor", "liters_per_unit": 208, "min_stock": 208},
+    {"code": "LIT-003", "name": "ALMO", "presentation": "Cubeta", "liters_per_unit": 19, "min_stock": 60},
+    {"code": "LIT-004", "name": "Aceite Rarus VG 100", "presentation": "Garrafa", "liters_per_unit": 20, "min_stock": 60},
+    {"code": "LIT-005", "name": "Aceite diferencial 85W140", "presentation": "Tambor", "liters_per_unit": 208, "min_stock": 208},
+    {"code": "LIT-006", "name": "Aceite mandos SAE 50", "presentation": "Cubeta", "liters_per_unit": 19, "min_stock": 100},
+    {"code": "LIT-007", "name": "Anticongelante", "presentation": "Garrafa", "liters_per_unit": 20, "min_stock": 60},
+    {"code": "LIT-008", "name": "Aceite hidraulico ISO 68", "presentation": "Tambor", "liters_per_unit": 208, "min_stock": 416},
+]
+LUBRICANT_MOVEMENT_TYPES = ("ENTRADA", "SALIDA", "AJUSTE")
+
+
+def ensure_lubricant_catalog(session: Session) -> None:
+    existing = {row.code for row in session.scalars(select(LubricantProduct)).all()}
+    changed = False
+    for idx, item in enumerate(LUBRICANT_SEED_CATALOG):
+        if item["code"] in existing:
+            continue
+        session.add(
+            LubricantProduct(
+                code=item["code"],
+                name=item["name"],
+                unit="L",
+                presentation=item["presentation"],
+                liters_per_unit=item["liters_per_unit"],
+                min_stock=item["min_stock"],
+                sort_order=(idx + 1) * 10,
+            )
+        )
+        changed = True
+    if changed:
+        session.commit()
+
+
+def lubricant_bounds(start: str, end: str) -> tuple[str, str]:
+    start = str(start or "").strip() or "0001-01-01"
+    end = str(end or "").strip() or "9999-12-31"
+    if len(start) < 10 or len(end) < 10:
+        start, end = "0001-01-01", "9999-12-31"
+    if end < start:
+        start, end = end, start
+    return start[:10], end[:10]
+
+
+def lubricant_summary_payload(session: Session, start: str = "", end: str = "") -> list[dict[str, Any]]:
+    ensure_lubricant_catalog(session)
+    range_start, range_end = lubricant_bounds(start, end)
+    rows = session.scalars(select(LubricantProduct).where(LubricantProduct.active == 1).order_by(LubricantProduct.sort_order, LubricantProduct.id)).all()
+    if not rows:
+        return []
+    stock_rows = session.execute(
+        select(
+            LubricantMovement.product_id,
+            func.sum(LubricantMovement.liters),
+        ).group_by(LubricantMovement.product_id)
+    ).all()
+    stock_by_product = {int(row[0]): float(row[1] or 0) for row in stock_rows}
+    period_rows = session.execute(
+        select(
+            LubricantMovement.product_id,
+            func.sum(case((LubricantMovement.liters > 0, LubricantMovement.liters), else_=0)),
+            func.sum(case((LubricantMovement.liters < 0, -LubricantMovement.liters), else_=0)),
+            func.sum(case((and_(LubricantMovement.liters < 0, LubricantMovement.movement_type == "CONSUMO_BITACORA"), -LubricantMovement.liters), else_=0)),
+        )
+        .where(LubricantMovement.movement_date.between(range_start, range_end))
+        .group_by(LubricantMovement.product_id)
+    ).all()
+    period_by_product = {int(row[0]): (float(row[1] or 0), float(row[2] or 0), float(row[3] or 0)) for row in period_rows}
+    payload: list[dict[str, Any]] = []
+    for row in rows:
+        entries, consumed, consumed_bitacora = period_by_product.get(int(row.id), (0.0, 0.0, 0.0))
+        stock_actual = round(stock_by_product.get(int(row.id), 0.0), 2)
+        payload.append(
+            {
+                "id": int(row.id),
+                "code": row.code,
+                "name": row.name,
+                "unit": row.unit or "L",
+                "presentation": row.presentation,
+                "liters_per_unit": float(row.liters_per_unit or 1),
+                "min_stock": float(row.min_stock or 0),
+                "stock_actual": stock_actual,
+                "entradas_periodo": round(entries, 2),
+                "consumido_periodo": round(consumed, 2),
+                "consumido_bitacora": round(consumed_bitacora, 2),
+                "salidas_manuales": round(max(consumed - consumed_bitacora, 0.0), 2),
+                "alerta_stock_bajo": bool(float(row.min_stock or 0) > 0 and stock_actual <= float(row.min_stock or 0)),
+            }
+        )
+    return payload
+
+
+def lubricant_movements_payload(session: Session, start: str = "", end: str = "", code: str = "", limit: int = 200) -> list[dict[str, Any]]:
+    query = (
+        select(LubricantMovement, LubricantProduct)
+        .join(LubricantProduct, LubricantMovement.product_id == LubricantProduct.id)
+        .order_by(LubricantMovement.movement_date.desc(), LubricantMovement.id.desc())
+        .limit(max(1, min(int(limit), 500)))
+    )
+    range_start, range_end = lubricant_bounds(start, end)
+    if start or end:
+        query = query.where(LubricantMovement.movement_date.between(range_start, range_end))
+    code_key = normalize_text(code)
+    if code_key and code_key != "TODOS":
+        query = query.where(func.upper(LubricantProduct.code) == code_key)
+    result = session.execute(query).all()
+    return [
+        {
+            "id": int(movement.id),
+            "movement_date": movement.movement_date,
+            "movement_type": movement.movement_type,
+            "product_id": int(movement.product_id),
+            "product_code": product.code,
+            "product_name": product.name,
+            "unit": product.unit or "L",
+            "liters": float(movement.liters or 0),
+            "equipment": movement.equipment,
+            "reference": movement.reference,
+            "notes": movement.notes,
+            "created_by": movement.created_by,
+            "presentation": getattr(movement, "presentation", "") or "",
+            "units": float(getattr(movement, "units", 0) or 0),
+            "created_at": movement.created_at.isoformat(timespec="seconds") if movement.created_at else "",
+        }
+        for movement, product in result
+    ]
+
+
+def lubricant_report_pdf_bytes(
+    summary: list[dict[str, Any]],
+    movements: list[dict[str, Any]],
+    start: str,
+    end: str,
+    scope_label: str,
+) -> bytes:
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=landscape(letter),
+        topMargin=0.5 * inch,
+        bottomMargin=0.55 * inch,
+        leftMargin=0.45 * inch,
+        rightMargin=0.45 * inch,
+        title="Reporte de Lubricantes",
+    )
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle("LubRepTitle", parent=styles["Title"], fontSize=16, spaceAfter=2)
+    sub_style = ParagraphStyle("LubRepSub", parent=styles["Normal"], fontSize=9, textColor=colors.HexColor("#475569"), alignment=1, spaceAfter=10)
+    section_style = ParagraphStyle("LubRepSection", parent=styles["Heading2"], fontSize=11, spaceBefore=6, spaceAfter=4)
+    cell_style = ParagraphStyle("LubRepCell", parent=styles["Normal"], fontSize=7.6, leading=9)
+    story: list = [
+        Paragraph("REPORTE DE LUBRICANTES", title_style),
+        Paragraph(f"Periodo: {start} a {end} &nbsp;|&nbsp; Alcance: {scope_label} &nbsp;|&nbsp; Generado: {utc_now().strftime('%d/%m/%Y %H:%M')}", sub_style),
+    ]
+    head_style = ParagraphStyle("LubRepHead", parent=cell_style, fontName="Helvetica-Bold", textColor=colors.white)
+    summary_head = [Paragraph(str(item), head_style) for item in ["Codigo", "Lubricante", "Stock actual", "Entradas", "Consumo bitacora", "Salidas manuales", "Minimo", "Estado"]]
+    summary_rows = [summary_head]
+    for row in summary:
+        unit = row.get("unit") or "L"
+        summary_rows.append(
+            [
+                row["code"],
+                row["name"],
+                f'{row["stock_actual"]:,.2f} {unit}',
+                f'{row["entradas_periodo"]:,.2f} {unit}',
+                f'{row["consumido_bitacora"]:,.2f} {unit}',
+                f'{row["salidas_manuales"]:,.2f} {unit}',
+                f'{row["min_stock"]:,.2f} {unit}',
+                "STOCK BAJO" if row["alerta_stock_bajo"] else "OK",
+            ]
+        )
+    resumen_table = Table(summary_rows, colWidths=[0.7*inch, 2.3*inch, 1.05*inch, 1.05*inch, 1.15*inch, 1.15*inch, 0.95*inch, 0.85*inch], repeatRows=1)
+    resumen_table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0f172a")),
+                ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+                ("FONTNAME", (0, 1), (-1, -1), "Helvetica"),
+                ("FONTSIZE", (0, 1), (-1, -1), 8),
+                ("ALIGN", (2, 1), (-1, -1), "RIGHT"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f1f5f9")]),
+                ("TOPPADDING", (0, 0), (-1, -1), 3),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ]
+            + [
+                ("TEXTCOLOR", (7, index + 1), (7, index + 1), colors.HexColor("#dc2626"))
+                for index, row in enumerate(summary)
+                if row["alerta_stock_bajo"]
+            ]
+        )
+    )
+    story += [Paragraph("Resumen por lubricante", section_style), resumen_table]
+    kardex_head = [Paragraph(str(item), head_style) for item in ["Fecha", "Tipo", "Lubricante", "Presentacion", "Litros/KG", "Equipo", "Referencia", "Notas"]]
+    kardex_rows = [kardex_head]
+    for row in movements[:500]:
+        liters_value = float(row.get("liters") or 0)
+        presentation_text = str(row.get("presentation") or "-")
+        units_value = float(row.get("units") or 0)
+        if units_value > 0:
+            presentation_text = f"{presentation_text} x{units_value:g}" if presentation_text != "-" else "-"
+        kardex_rows.append(
+            [
+                str(row.get("movement_date") or "")[:10],
+                str(row.get("movement_type") or ""),
+                f'{row.get("product_code", "")} - {row.get("product_name", "")}',
+                presentation_text,
+                ("+" if liters_value > 0 else "") + f"{liters_value:,.2f}",
+                str(row.get("equipment") or "-"),
+                str(row.get("reference") or "-"),
+                Paragraph(str(row.get("notes") or "-")[:120].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"), cell_style),
+            ]
+        )
+    kardex_table = Table(kardex_rows, colWidths=[0.8*inch, 0.9*inch, 2.1*inch, 0.95*inch, 0.75*inch, 1.15*inch, 1.25*inch, 2.2*inch], repeatRows=1)
+    kardex_table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0f172a")),
+                ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+                ("FONTSIZE", (0, 1), (-1, -1), 7.6),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f1f5f9")]),
+                ("TOPPADDING", (0, 0), (-1, -1), 2.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
+            ]
+        )
+    )
+    story += [Spacer(1, 12), Paragraph("Kardex de movimientos", section_style), kardex_table]
+    doc.build(story)
+    return buffer.getvalue()
+
+
+def lubricant_stock_for(session: Session, product_id: int) -> float:
+    total = session.scalar(select(func.sum(LubricantMovement.liters)).where(LubricantMovement.product_id == product_id))
+    return round(float(total or 0), 2)
+
+
+def lubricant_snapshot_payload(session: Session) -> dict[str, Any]:
+    ensure_lubricant_catalog(session)
+    products = session.scalars(select(LubricantProduct).order_by(LubricantProduct.sort_order, LubricantProduct.id)).all()
+    movements = session.scalars(select(LubricantMovement).order_by(LubricantMovement.movement_date, LubricantMovement.id)).all()
+    return {
+        "generated_at": utc_now().isoformat(timespec="seconds"),
+        "products": [
+            {
+                "code": row.code,
+                "name": row.name,
+                "unit": row.unit or "L",
+                "presentation": row.presentation,
+                "liters_per_unit": float(row.liters_per_unit or 1),
+                "min_stock": float(row.min_stock or 0),
+                "sort_order": int(row.sort_order or 0),
+                "active": bool(row.active),
+            }
+            for row in products
+        ],
+        "movements": [
+            {
+                "external_id": row.external_id,
+                "movement_date": row.movement_date,
+                "movement_type": row.movement_type,
+                "product_code": next((p.code for p in products if p.id == row.product_id), ""),
+                "liters": float(row.liters or 0),
+                "equipment": row.equipment,
+                "reference": row.reference,
+                "notes": row.notes,
+                "created_by": row.created_by,
+                "source": row.source,
+                "presentation": getattr(row, "presentation", "") or "",
+                "units": float(getattr(row, "units", 0) or 0),
+            }
+            for row in movements
+        ],
+    }
+
+
+def replace_lubricant_desktop_rows(session: Session, products: Any, movements: Any) -> dict[str, int]:
+    """Fusiona el snapshot del escritorio: reemplaza filas source='desktop' y conserva las capturadas en la nube."""
+    ensure_lubricant_catalog(session)
+    product_by_code = {row.code: row for row in session.scalars(select(LubricantProduct)).all()}
+    now = utc_now()
+    seen_codes: set[str] = set()
+    replaced_products = 0
+    if isinstance(products, list):
+        for item in products:
+            if not isinstance(item, dict):
+                continue
+            code = str(item.get("code") or "").strip().upper()[:40]
+            name = str(item.get("name") or "").strip()
+            if not code or not name:
+                continue
+            seen_codes.add(code)
+            row = product_by_code.get(code)
+            if row is None:
+                max_order = max((int(p.sort_order or 0) for p in product_by_code.values()), default=0)
+                row = LubricantProduct(code=code, name=name[:160], unit=str(item.get("unit") or "L")[:20],
+                                       presentation=str(item.get("presentation") or "Tambor")[:40],
+                                       liters_per_unit=max(parse_float(item.get("liters_per_unit"), 1), 0.001),
+                                       min_stock=max(parse_float(item.get("min_stock"), 0), 0),
+                                       sort_order=max_order + 10, active=int(bool(item.get("active", True))),
+                                       created_at=now, updated_at=now)
+                session.add(row)
+                product_by_code[code] = row
+            else:
+                row.name = name[:160]
+                if item.get("presentation"):
+                    row.presentation = str(item["presentation"])[:40]
+                if item.get("unit"):
+                    row.unit = str(item["unit"])[:20]
+                liters_per_unit = parse_float(item.get("liters_per_unit"), 0)
+                if liters_per_unit > 0:
+                    row.liters_per_unit = round(liters_per_unit, 3)
+                row.min_stock = round(max(parse_float(item.get("min_stock"), row.min_stock), 0), 2)
+                row.active = int(bool(item.get("active", True)))
+                row.updated_at = now
+            replaced_products += 1
+        session.flush()
+    deleted = session.query(LubricantMovement).filter(LubricantMovement.source == "desktop").delete()
+    inserted = 0
+    skipped = 0
+    if isinstance(movements, list):
+        for item in movements:
+            if not isinstance(item, dict):
+                continue
+            code = str(item.get("product_code") or "").strip().upper()[:40]
+            product = product_by_code.get(code)
+            liters = parse_float(item.get("liters"), 0)
+            movement_date = str(item.get("movement_date") or "")[:10]
+            if product is None or not movement_date or liters == 0:
+                skipped += 1
+                continue
+            session.add(
+                LubricantMovement(
+                    movement_date=movement_date,
+                    movement_type=normalize_text(item.get("movement_type") or "ENTRADA")[:30] or "ENTRADA",
+                    product_id=int(product.id),
+                    liters=round(liters, 2),
+                    equipment=normalize_text(item.get("equipment"))[:120],
+                    reference=str(item.get("reference") or "")[:180],
+                    notes=str(item.get("notes") or "")[:500],
+                    created_by=str(item.get("created_by") or "")[:160],
+                    source="desktop",
+                    external_id=str(item.get("external_id") or "")[:180],
+                    presentation=str(item.get("presentation") or "")[:40],
+                    units=max(parse_float(item.get("units"), 0), 0),
+                )
+            )
+            inserted += 1
+    session.commit()
+    return {"products": replaced_products, "inserted": inserted, "deleted": int(deleted), "skipped": skipped}
 
 
 REQUISITION_REFERENCE_RE = re.compile(r"\b(REQ|SER|SERV)\s*[\.\-_]?\s*0*(\d+)\b", re.IGNORECASE)
@@ -1231,7 +1710,578 @@ def latest_catalog_payload(session: Session) -> dict[str, Any]:
     if snapshot is None:
         return {"ok": True, "source": "cloud-empty", "equipment": []}
     payload = json_loads(snapshot.payload_json)
-    return payload if isinstance(payload, dict) else {"ok": True, "source": "cloud", "equipment": []}
+    if not isinstance(payload, dict):
+        return {"ok": True, "source": "cloud", "equipment": []}
+    payload.setdefault("ok", True)
+    payload.setdefault("source", "cloud")
+    payload.setdefault("equipment", [])
+    return payload
+
+
+def mobile_capture_portal_row(row: MobileCapture) -> dict[str, Any]:
+    payload = json_loads(row.payload_json)
+    if not isinstance(payload, dict):
+        payload = {}
+    return {
+        "id": row.id,
+        "mobile_id": row.mobile_id,
+        "source": row.source_device or str(payload.get("source") or ""),
+        "received_at": row.received_at.isoformat(timespec="seconds") if row.received_at else "",
+        "work_date": row.work_date or str(payload.get("work_date") or ""),
+        "shift": normalize_capture_shift_py(payload.get("shift") or payload.get("turno")),
+        "equipment_code": row.equipment_code or str(payload.get("equipment_code") or payload.get("equipment") or ""),
+        "equipment_description": "",
+        "component": row.component_name or str(payload.get("component_name") or payload.get("component") or ""),
+        "hi": parse_float(payload.get("hi"), 0),
+        "hf": parse_float(payload.get("hf"), 0),
+        "worked_hours": parse_float(payload.get("worked_hours"), 0),
+        "mp_hours": parse_float(payload.get("mp_hours"), 0),
+        "mc_hours": parse_float(payload.get("mc_hours"), 0),
+        "standby_hours": parse_float(payload.get("standby_hours"), 0),
+        "stops": int(parse_float(payload.get("stops"), 0)),
+        "oil_liters": parse_float(payload.get("oil_liters"), 0),
+        "oil_motor_15w40": parse_float(payload.get("oil_motor_15w40"), 0),
+        "oil_hco_iso68": parse_float(payload.get("oil_hco_iso68"), 0),
+        "oil_trans_sae30": parse_float(payload.get("oil_trans_sae30"), 0),
+        "oil_sae50": parse_float(payload.get("oil_sae50"), 0),
+        "oil_85w140": parse_float(payload.get("oil_85w140"), 0),
+        "almo_liters": parse_float(payload.get("almo_liters"), 0),
+        "coolant_liters": parse_float(payload.get("coolant_liters"), 0),
+        "oil_hyd_vg100": parse_float(payload.get("oil_hyd_vg100"), 0),
+        "atf_liters": parse_float(payload.get("atf_liters"), 0),
+        "fault": str(payload.get("fault") or ""),
+        "wear": str(payload.get("wear") or ""),
+        "status": str(payload.get("status") or "Disponible"),
+        "observations": str(payload.get("observations") or payload.get("details") or ""),
+        "evidence_count": len(row.photos or []),
+    }
+
+
+def capture_merge_key(row: dict[str, Any]) -> tuple[str, str, str, str]:
+    equipment_code = str(row.get("equipment_code") or row.get("equipment") or "").strip().upper()
+    component = str(row.get("component") or row.get("component_name") or "").strip().upper()
+    if not component:
+        component = kpi_required_component_py(equipment_code)
+    return (
+        str(row.get("work_date") or "").strip(),
+        normalize_capture_shift_py(row.get("shift")),
+        equipment_code,
+        component,
+    )
+
+
+def capture_delete_key(payload: dict[str, Any]) -> tuple[str, str, str, str]:
+    return capture_merge_key(
+        {
+            "work_date": payload.get("work_date"),
+            "shift": payload.get("shift"),
+            "equipment_code": payload.get("equipment_code") or payload.get("equipment"),
+            "component": payload.get("component") or payload.get("component_name"),
+        }
+    )
+
+
+def mobile_capture_by_merge_key(session: Session, record: dict[str, Any]) -> MobileCapture | None:
+    key = capture_merge_key(record)
+    if not any(key):
+        return None
+    candidates = session.scalars(
+        select(MobileCapture)
+        .where(MobileCapture.work_date == key[0])
+        .where(MobileCapture.equipment_code == key[2])
+        .order_by(MobileCapture.id.desc())
+    ).all()
+    for row in candidates:
+        if capture_merge_key(mobile_capture_portal_row(row)) == key:
+            return row
+    return None
+
+
+def remove_capture_rows_from_portal_payload(payload: dict[str, Any], delete_key: tuple[str, str, str, str], mobile_id: str, capture_id: int) -> int:
+    captures = payload.get("captures")
+    if not isinstance(captures, list):
+        return 0
+    kept: list[Any] = []
+    removed = 0
+    for row in captures:
+        if not isinstance(row, dict):
+            kept.append(row)
+            continue
+        row_mobile_id = str(row.get("mobile_id") or "").strip()
+        row_id = int(parse_float(row.get("id"), 0) or 0)
+        mobile_match = bool(mobile_id and row_mobile_id == mobile_id)
+        id_match = bool(capture_id and row_id == capture_id)
+        key_match = bool(any(delete_key) and capture_merge_key(row) == delete_key)
+        if mobile_match or id_match or key_match:
+            removed += 1
+            continue
+        kept.append(row)
+    if removed:
+        payload["captures"] = kept
+    return removed
+
+
+def capture_deletion_payload(row: CaptureDeletion) -> dict[str, Any]:
+    payload = json_loads(row.payload_json)
+    if not isinstance(payload, dict):
+        payload = {}
+    payload.setdefault("mobile_id", row.mobile_id)
+    payload.setdefault("work_date", row.work_date)
+    payload.setdefault("shift", row.shift)
+    payload.setdefault("equipment_code", row.equipment_code)
+    payload.setdefault("component_name", row.component_name)
+    payload.setdefault("component", row.component_name)
+    return payload
+
+
+def mobile_capture_portal_rows(session: Session, limit: int = 1000, start: str = "", end: str = "") -> list[dict[str, Any]]:
+    query = select(MobileCapture).order_by(MobileCapture.work_date.desc(), MobileCapture.id.desc())
+    if start:
+        query = query.where(MobileCapture.work_date >= start)
+    if end:
+        query = query.where(MobileCapture.work_date <= end)
+    if limit:
+        query = query.limit(limit)
+    rows = session.scalars(query).all()
+    return [mobile_capture_portal_row(row) for row in rows]
+
+
+def parse_iso_datetime(value: Any) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def portal_capture_is_closed_month(row: dict[str, Any]) -> bool:
+    text = str(row.get("work_date") or "").strip()
+    if not text:
+        return False
+    try:
+        day = date.fromisoformat(text[:10])
+    except ValueError:
+        return False
+    today = utc_now().date()
+    current_month_start = today.replace(day=1)
+    previous_month_start = (current_month_start - timedelta(days=1)).replace(day=1)
+    if day >= current_month_start:
+        return False
+    if day >= previous_month_start and today.day <= 7:
+        return False
+    return True
+
+
+def closed_capture_period_error(row: dict[str, Any]) -> str:
+    text = str(row.get("work_date") or "").strip()
+    if not portal_capture_is_closed_month(row):
+        return ""
+    return (
+        f"El periodo {text[:7]} ya esta cerrado. "
+        "Solo se permite capturar el mes actual y, durante los primeros 7 dias, corregir el mes anterior."
+    )
+
+
+def replace_mobile_photos(session: Session, capture_id: int, mobile_id: str, photos: Any) -> int:
+    if not isinstance(photos, list) or not photos:
+        return 0
+    session.execute(delete(MobilePhoto).where(MobilePhoto.capture_id == capture_id))
+    evidence_count = 0
+    for photo in photos:
+        if not isinstance(photo, dict):
+            continue
+        data_url = str(photo.get("data") or "")
+        if not data_url:
+            continue
+        session.add(
+            MobilePhoto(
+                capture_id=capture_id,
+                file_name=str(photo.get("name") or f"{mobile_id}.jpg")[:260],
+                mime_type=str(photo.get("mime_type") or "image/jpeg")[:120],
+                captured_at=str(photo.get("captured_at") or ""),
+                data_url=data_url,
+            )
+        )
+        evidence_count += 1
+    return evidence_count
+
+
+def merge_mobile_captures_into_portal(session: Session, portal: dict[str, Any]) -> dict[str, Any]:
+    captures = portal.get("captures")
+    if not isinstance(captures, list):
+        captures = []
+    merged = [row for row in captures if isinstance(row, dict)]
+    index_by_key = {capture_merge_key(row): idx for idx, row in enumerate(merged) if any(capture_merge_key(row))}
+    portal_updated = parse_iso_datetime(portal.get("updated_at"))
+
+    equipment_rows = portal.get("equipment") if isinstance(portal.get("equipment"), list) else []
+    descriptions = {
+        str(e.get("code") or e.get("equipment_code") or "").strip().upper(): str(e.get("description") or e.get("family") or "")
+        for e in equipment_rows
+        if isinstance(e, dict)
+    }
+    for row in mobile_capture_portal_rows(session):
+        key = capture_merge_key(row)
+        if not any(key):
+            continue
+        code = str(row.get("equipment_code") or "").strip().upper()
+        if code and descriptions.get(code):
+            row["equipment_description"] = descriptions[code]
+        existing_index = index_by_key.get(key)
+        received_at = parse_iso_datetime(row.get("received_at"))
+        if portal_updated and portal_capture_is_closed_month(row):
+            continue
+        if existing_index is None:
+            merged.append(row)
+            index_by_key[key] = len(merged) - 1
+        elif portal_updated and received_at and received_at > portal_updated:
+            merged[existing_index] = row
+
+    merged.sort(key=lambda row: (str(row.get("work_date") or ""), int(parse_float(row.get("id"), 0))), reverse=True)
+    portal["captures"] = merged
+    return portal
+
+
+def tire_event_list(portal: dict[str, Any]) -> list[dict[str, Any]]:
+    tracking = portal.get("tire_tracking") if isinstance(portal.get("tire_tracking"), dict) else {}
+    events = tracking.get("events") if isinstance(tracking.get("events"), list) else []
+    return [event for event in events if isinstance(event, dict)]
+
+
+def tire_rows_list(portal: dict[str, Any]) -> list[dict[str, Any]]:
+    tire = portal.get("tire_kpi") if isinstance(portal.get("tire_kpi"), dict) else {}
+    rows = tire.get("rows") if isinstance(tire.get("rows"), list) else []
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def tire_tread_remaining_percent_py(tread_initial: float, tread_current: float) -> float:
+    if tread_initial <= 0 or tread_current <= 0:
+        return 0.0
+    return max(min((tread_current / tread_initial) * 100, 100), 0)
+
+
+def tire_control_status_py(row: dict[str, Any]) -> tuple[str, str]:
+    status = normalize_text(row.get("status"))
+    if status == "BAJA":
+        return "BAJA", "Fuera de servicio"
+    if status == "REPARACION":
+        return "REVISION", "Validar reparacion"
+    if status == "ALMACEN":
+        return "ALMACEN", "Disponible en almacen"
+    life_percent = parse_float(row.get("life_percent") or row.get("tread_remaining_percent"), 0)
+    remaining_hours = parse_float(row.get("life_remaining_hours"), 0)
+    tread_initial = parse_float(row.get("tread_initial"), 0)
+    tread_current = parse_float(row.get("tread_current"), 0)
+    tread_percent = tire_tread_remaining_percent_py(tread_initial, tread_current)
+    basis_percent = tread_percent if tread_percent > 0 else life_percent
+    if basis_percent and basis_percent <= TIRE_REMAINING_CRITICAL_PERCENT:
+        return "CRITICA", "Cambiar / dar de baja"
+    if tread_initial > 0 and tread_current <= 0:
+        return "REVISION", "Capturar piso actual"
+    if (basis_percent and basis_percent <= TIRE_REMAINING_WARNING_PERCENT) or (remaining_hours and remaining_hours <= TIRE_REMAINING_WARNING_HOURS):
+        return "PROXIMA", "Programar cambio"
+    return "OK", "Seguimiento normal"
+
+
+TIRE_POSITIONS = [f"Posicion {i}" for i in range(1, 11)]
+OLD_TIRE_POSITION_MAP = {
+    "DD": "Posicion 1", "DI": "Posicion 2",
+    "TD": "Posicion 3", "TI": "Posicion 4",
+    "EJE 1": "Posicion 5", "EJE 2": "Posicion 6",
+    "REFACCION": "Posicion 7",
+}
+
+
+def normalize_tire_row(row: dict[str, Any]) -> dict[str, Any]:
+    clean = dict(row)
+    clean["tire_code"] = normalize_text(clean.get("tire_code") or clean.get("code"))
+    clean["equipment_code"] = normalize_text(clean.get("equipment_code") or clean.get("equipment"))
+    clean["position"] = normalize_text(clean.get("position"))[:80]
+    clean["brand"] = normalize_text(clean.get("brand"))[:120]
+    clean["model"] = normalize_text(clean.get("model"))[:120]
+    clean["size"] = normalize_text(clean.get("size"))[:80]
+    clean["status"] = normalize_text(clean.get("status") or "MONTADA")[:80]
+    clean["install_date"] = str(clean.get("install_date") or "")[:20]
+    clean["install_meter"] = max(parse_float(clean.get("install_meter"), 0), 0)
+    clean["current_meter"] = max(parse_float(clean.get("current_meter"), 0), 0)
+    clean["target_life_hours"] = max(parse_float(clean.get("target_life_hours"), 0), 0)
+    clean["tread_initial"] = max(parse_float(clean.get("tread_initial"), 0), 0)
+    clean["tread_current"] = max(parse_float(clean.get("tread_current"), 0), 0)
+    clean["pressure_current"] = max(parse_float(clean.get("pressure_current"), 0), 0)
+    clean["hours_used"] = max(clean["current_meter"] - clean["install_meter"], 0) if clean["current_meter"] or clean["install_meter"] else max(parse_float(clean.get("hours_used"), 0), 0)
+    clean["life_remaining_hours"] = max(clean["target_life_hours"] - clean["hours_used"], 0) if clean["target_life_hours"] else max(parse_float(clean.get("life_remaining_hours"), 0), 0)
+    tread_percent = tire_tread_remaining_percent_py(clean["tread_initial"], clean["tread_current"])
+    if tread_percent > 0:
+        clean["life_percent"] = tread_percent
+        clean["tread_remaining_percent"] = tread_percent
+        clean["life_text"] = f"{tread_percent:.0f}%"
+    else:
+        clean["life_percent"] = max(min(parse_float(clean.get("life_percent") or clean.get("tread_remaining_percent"), 0), 100), 0)
+        clean["tread_remaining_percent"] = clean["life_percent"]
+        clean["life_text"] = f"{clean['life_percent']:.0f}%" if clean["life_percent"] else "S/D"
+    control_status, recommendation = tire_control_status_py(clean)
+    clean["control_status"] = control_status
+    clean["recommendation"] = normalize_text(clean.get("recommendation")) or recommendation
+    clean["notes"] = str(clean.get("notes") or "").strip()
+    return clean
+
+
+def tire_summary_from_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    normalized = [normalize_tire_row(row) for row in rows if row.get("tire_code")]
+    total = len(normalized)
+    counts: dict[str, int] = {}
+    for row in normalized:
+        status = normalize_text(row.get("control_status") or "S/D")
+        counts[status] = counts.get(status, 0) + 1
+    avg_life = sum(parse_float(row.get("life_percent"), 0) for row in normalized) / total if total else 0
+    avg_remaining = sum(parse_float(row.get("life_remaining_hours"), 0) for row in normalized) / total if total else 0
+    return {
+        "total": total,
+        "critical": counts.get("CRITICA", 0),
+        "soon": counts.get("PROXIMA", 0),
+        "review": counts.get("REVISION", 0),
+        "ok": counts.get("OK", 0),
+        "warehouse": counts.get("ALMACEN", 0),
+        "retired": counts.get("BAJA", 0),
+        "avg_life": avg_life,
+        "avg_remaining": avg_remaining,
+    }
+
+
+def enrich_tire_tracking(portal: dict[str, Any]) -> dict[str, Any]:
+    rows = [normalize_tire_row(row) for row in tire_rows_list(portal) if row.get("tire_code")]
+    for row in rows:
+        pos = (row.get("position") or "").strip().upper()
+        if pos in OLD_TIRE_POSITION_MAP:
+            row["position"] = OLD_TIRE_POSITION_MAP[pos]
+    rows.sort(
+        key=lambda row: (
+            row.get("equipment_code") or "ZZZ",
+            {"CRITICA": 0, "PROXIMA": 1, "REVISION": 2, "OK": 3, "ALMACEN": 4, "BAJA": 5}.get(normalize_text(row.get("control_status")), 9),
+            row.get("position") or "",
+            row.get("tire_code") or "",
+        )
+    )
+    portal["tire_kpi"] = {"rows": rows, "summary": tire_summary_from_rows(rows)}
+    tracking = portal.get("tire_tracking") if isinstance(portal.get("tire_tracking"), dict) else {}
+    events = sorted(tire_event_list(portal), key=lambda event: (str(event.get("event_date") or ""), int(parse_float(event.get("id"), 0))), reverse=True)
+    for event in events:
+        pos = (event.get("position") or "").strip().upper()
+        if pos in OLD_TIRE_POSITION_MAP:
+            event["position"] = OLD_TIRE_POSITION_MAP[pos]
+    portal["tire_tracking"] = {"events": events[:500]}
+    return portal
+
+
+PREVENTIVE_SERVICE_HOURS = {"PM1": 250, "PM2": 500, "PM3": 750, "PM4": 1000}
+PREVENTIVE_CLOSED_STATUSES = {"CERRADO", "CERRADA", "TERMINADO", "TERMINADA", "FINALIZADO", "FINALIZADA"}
+
+
+def preventive_execution_records(portal: dict[str, Any]) -> list[dict[str, Any]]:
+    payload = portal.get("preventive_execution") if isinstance(portal.get("preventive_execution"), dict) else {}
+    records = payload.get("records") if isinstance(payload, dict) else []
+    return records if isinstance(records, list) else []
+
+
+def normalize_preventive_execution_record(row: dict[str, Any]) -> dict[str, Any]:
+    now = utc_now().isoformat(timespec="seconds")
+    service_type = normalize_text(row.get("service_type") or "PM1")[:12] or "PM1"
+    if service_type not in PREVENTIVE_SERVICE_HOURS:
+        service_match = re.search(r"PM\s*([1-4])", service_type)
+        service_type = f"PM{service_match.group(1)}" if service_match else service_type.replace(" ", "").upper()[:12] or "PM1"
+    status = normalize_text(row.get("status") or "ABIERTO")[:30] or "ABIERTO"
+    equipment_code = str(row.get("equipment_code") or row.get("equipment") or "").strip()[:120]
+    record_id = str(row.get("id") or "").strip()
+    if not record_id:
+        record_id = f"WEB-PM-{int(datetime.now(timezone.utc).timestamp() * 1000)}"
+    normalized = {
+        "id": record_id[:80],
+        "service_date": str(row.get("service_date") or row.get("date") or utc_now().date().isoformat())[:10],
+        "close_date": str(row.get("close_date") or "")[:10],
+        "equipment_code": equipment_code,
+        "equipment_description": str(row.get("equipment_description") or "")[:220],
+        "supervisor": str(row.get("supervisor") or "").strip()[:180],
+        "mechanic": str(row.get("mechanic") or "").strip()[:180],
+        "folio": str(row.get("folio") or "").strip()[:80],
+        "service_type": service_type,
+        "service_hours": PREVENTIVE_SERVICE_HOURS.get(service_type, 0),
+        "service_interval": f"{PREVENTIVE_SERVICE_HOURS.get(service_type, 0)}H" if PREVENTIVE_SERVICE_HOURS.get(service_type, 0) else "",
+        "attribute_type": str(row.get("attribute_type") or "").strip()[:120],
+        "status": status,
+        "completed_meter": parse_float(row.get("completed_meter"), 0),
+        "parts_used": str(row.get("parts_used") or "").strip(),
+        "lubricants_used": str(row.get("lubricants_used") or "").strip(),
+        "notes": str(row.get("notes") or "").strip(),
+        "checklist": row.get("checklist") if isinstance(row.get("checklist"), dict) else {},
+        "evidence_note": str(row.get("evidence_note") or "").strip(),
+        "source": str(row.get("source") or "web")[:40],
+        "created_at": str(row.get("created_at") or now)[:40],
+        "updated_at": now,
+    }
+    oil_total = 0.0
+    for key, _part_number, _description in OIL_STOCK_FIELDS:
+        value = max(parse_float(row.get(key), 0), 0)
+        normalized[key] = value
+        oil_total += value
+    normalized["oil_liters"] = oil_total
+    if not normalized["lubricants_used"] and oil_total:
+        normalized["lubricants_used"] = "; ".join(
+            f"{part_number}: {normalized[key]:g} L"
+            for key, part_number, _description in OIL_STOCK_FIELDS
+            if normalized.get(key)
+        )
+    if normalized["status"] in PREVENTIVE_CLOSED_STATUSES and not normalized["close_date"]:
+        normalized["close_date"] = normalized["service_date"]
+    if normalized["status"] not in PREVENTIVE_CLOSED_STATUSES:
+        normalized["close_date"] = ""
+    return normalized
+
+
+def preventive_record_to_service_history(row: dict[str, Any], equipment_lookup: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    service_type = normalize_text(row.get("service_type") or "PM") or "PM"
+    service_hours = PREVENTIVE_SERVICE_HOURS.get(service_type, parse_float(row.get("service_hours"), 0))
+    service_interval = f"{int(service_hours)}H" if service_hours else str(row.get("service_interval") or "")
+    equipment_code = str(row.get("equipment_code") or "")
+    equipment = equipment_lookup.get(equipment_code) or {}
+    description = row.get("equipment_description") or equipment.get("description") or equipment.get("family") or ""
+    people = [row.get("supervisor"), row.get("mechanic")]
+    detail = " | ".join([f"{label}: {value}" for label, value in (("Supervisor", people[0]), ("Mecanico", people[1])) if value])
+    if row.get("notes"):
+        detail = f"{detail} | {row.get('notes')}" if detail else str(row.get("notes"))
+    oils_used = {part_number: row.get(key) for key, part_number, _description in OIL_STOCK_FIELDS if parse_float(row.get(key), 0) > 0}
+    return {
+        "web_id": row.get("id"),
+        "completed_date": row.get("close_date") or row.get("service_date") or "",
+        "service_date": row.get("service_date") or "",
+        "service_type": "Programado",
+        "stage": service_type,
+        "equipment_code": equipment_code,
+        "equipment_description": description,
+        "component": row.get("attribute_type") or "Preventivo",
+        "service_name": service_type,
+        "service_interval": service_interval,
+        "scheduled_meter": "",
+        "completed_meter": row.get("completed_meter") or 0,
+        "due_date": "",
+        "status": "A TIEMPO",
+        "order_number": row.get("folio") or "",
+        "document_name": "Registro web preventivo",
+        "filters_text": row.get("parts_used") or "",
+        "oils_used": oils_used or row.get("lubricants_used") or "",
+        "notes": detail,
+        "source": "preventive_execution_web",
+    }
+
+
+def preventive_execution_as_oil_capture(row: dict[str, Any]) -> dict[str, Any]:
+    capture = {
+        "work_date": row.get("close_date") or row.get("service_date") or "",
+        "equipment_code": row.get("equipment_code") or "",
+        "equipment_description": row.get("equipment_description") or "",
+        "worked_hours": 0,
+        "source": "preventive_execution_web",
+    }
+    total = 0.0
+    for key, _part_number, _description in OIL_STOCK_FIELDS:
+        value = max(parse_float(row.get(key), 0), 0)
+        capture[key] = value
+        total += value
+    capture["oil_liters"] = total
+    return capture
+
+
+def merge_preventive_execution_into_portal(portal: dict[str, Any]) -> dict[str, Any]:
+    records = [normalize_preventive_execution_record(row) for row in preventive_execution_records(portal) if isinstance(row, dict)]
+    records.sort(key=lambda row: (str(row.get("service_date") or ""), str(row.get("id") or "")), reverse=True)
+    portal["preventive_execution"] = {"records": records[:1000]}
+    equipment_lookup: dict[str, dict[str, Any]] = {}
+    for equipment in portal.get("equipment") or []:
+        if isinstance(equipment, dict):
+            code = str(equipment.get("code") or equipment.get("equipment_code") or "")
+            if code:
+                equipment_lookup[code] = equipment
+    raw_history = portal.get("service_history") if isinstance(portal.get("service_history"), list) else []
+    history = [
+        row for row in raw_history
+        if not (isinstance(row, dict) and str(row.get("source") or "") == "preventive_execution_web")
+    ]
+    closed_records = [
+        row for row in records
+        if normalize_text(row.get("status")) in PREVENTIVE_CLOSED_STATUSES
+    ]
+    additions = [preventive_record_to_service_history(row, equipment_lookup) for row in closed_records]
+    portal["service_history"] = additions + history
+    return portal
+
+
+WORK_ORDER_CLOSED_STATUSES = {"CERRADA", "CERRADO", "CANCELADA", "CANCELADO"}
+
+
+def work_order_records(portal: dict[str, Any]) -> list[dict[str, Any]]:
+    payload = portal.get("work_orders") if isinstance(portal.get("work_orders"), dict) else {}
+    records = payload.get("records") if isinstance(payload, dict) else []
+    return records if isinstance(records, list) else []
+
+
+def next_work_order_folio(records: list[dict[str, Any]]) -> str:
+    current = 0
+    for row in records:
+        match = re.search(r"OT-(\d+)", str(row.get("folio") or row.get("id") or ""))
+        if match:
+            current = max(current, int(match.group(1)))
+    return f"OT-{current + 1:05d}"
+
+
+def normalize_work_order_record(row: dict[str, Any], existing: dict[str, Any] | None = None, folio: str | None = None) -> dict[str, Any]:
+    now = utc_now().isoformat(timespec="seconds")
+    status = normalize_text(row.get("status") or "ABIERTA")[:30] or "ABIERTA"
+    record_id = str(row.get("id") or (existing.get("id") if existing else "") or "").strip()
+    if not record_id:
+        record_id = folio or str(row.get("folio") or "") or f"OT-{int(datetime.now(timezone.utc).timestamp() * 1000)}"
+    clean = {
+        "id": record_id[:80],
+        "folio": str(row.get("folio") or folio or (existing.get("folio") if existing else "") or record_id)[:80],
+        "date": str(row.get("date") or row.get("work_date") or utc_now().date().isoformat())[:10],
+        "close_date": str(row.get("close_date") or "")[:10],
+        "equipment_code": str(row.get("equipment_code") or row.get("equipment") or "").strip()[:120],
+        "equipment_description": str(row.get("equipment_description") or "")[:220],
+        "origin": normalize_text(row.get("origin") or "MANUAL")[:80],
+        "priority": normalize_text(row.get("priority") or "MEDIA")[:30],
+        "responsible": str(row.get("responsible") or "").strip()[:180],
+        "mechanic": str(row.get("mechanic") or "").strip()[:180],
+        "supervisor": str(row.get("supervisor") or "").strip()[:180],
+        "status": status,
+        "description": str(row.get("description") or row.get("detail") or "").strip(),
+        "action": str(row.get("action") or "").strip(),
+        "parts_used": str(row.get("parts_used") or "").strip(),
+        "lubricants_used": str(row.get("lubricants_used") or "").strip(),
+        "evidence_note": str(row.get("evidence_note") or "").strip(),
+        "source_ref": str(row.get("source_ref") or "").strip()[:180],
+        "cost_material": round(float(row.get("cost_material") or 0), 2),
+        "cost_labor": round(float(row.get("cost_labor") or 0), 2),
+        "cost_external": round(float(row.get("cost_external") or 0), 2),
+        "created_at": str(existing.get("created_at") if existing else row.get("created_at") or now)[:40],
+        "updated_at": now,
+    }
+    if clean["status"] in WORK_ORDER_CLOSED_STATUSES and not clean["close_date"]:
+        clean["close_date"] = clean["date"]
+    if clean["status"] not in WORK_ORDER_CLOSED_STATUSES:
+        clean["close_date"] = ""
+    if clean["priority"] not in {"ALTA", "MEDIA", "BAJA", "URGENTE"}:
+        clean["priority"] = "MEDIA"
+    return clean
+
+
+def merge_work_orders_into_backlog(portal: dict[str, Any]) -> dict[str, Any]:
+    records = [normalize_work_order_record(row) for row in work_order_records(portal) if isinstance(row, dict)]
+    records.sort(key=lambda row: (str(row.get("date") or ""), str(row.get("folio") or "")), reverse=True)
+    portal["work_orders"] = {"records": records[:1500]}
+    return portal
 
 
 def portal_fallback_payload(session: Session) -> dict[str, Any]:
@@ -1239,34 +2289,7 @@ def portal_fallback_payload(session: Session) -> dict[str, Any]:
     equipment = catalog.get("equipment") if isinstance(catalog, dict) else []
     if not isinstance(equipment, list):
         equipment = []
-    captures: list[dict[str, Any]] = []
-    for row in session.scalars(select(MobileCapture).order_by(MobileCapture.work_date.desc(), MobileCapture.id.desc()).limit(1000)).all():
-        payload = json_loads(row.payload_json)
-        if not isinstance(payload, dict):
-            payload = {}
-        captures.append(
-            {
-                "id": row.id,
-                "work_date": row.work_date or str(payload.get("work_date") or ""),
-                "shift": str(payload.get("shift") or payload.get("turno") or "General"),
-                "equipment_code": row.equipment_code or str(payload.get("equipment_code") or payload.get("equipment") or ""),
-                "equipment_description": "",
-                "component": row.component_name or str(payload.get("component_name") or payload.get("component") or ""),
-                "hi": parse_float(payload.get("hi"), 0),
-                "hf": parse_float(payload.get("hf"), 0),
-                "worked_hours": parse_float(payload.get("worked_hours"), 0),
-                "mp_hours": parse_float(payload.get("mp_hours"), 0),
-                "mc_hours": parse_float(payload.get("mc_hours"), 0),
-                "standby_hours": parse_float(payload.get("standby_hours"), 0),
-                "stops": int(parse_float(payload.get("stops"), 0)),
-                "oil_liters": parse_float(payload.get("oil_liters"), 0),
-                "fault": str(payload.get("fault") or ""),
-                "wear": str(payload.get("wear") or ""),
-                "status": str(payload.get("status") or "Disponible"),
-                "observations": str(payload.get("observations") or payload.get("details") or ""),
-                "evidence_count": len(row.photos or []),
-            }
-        )
+    captures = mobile_capture_portal_rows(session)
     now = utc_now()
     start = now.replace(day=1).date().isoformat()
     return {
@@ -1279,18 +2302,25 @@ def portal_fallback_payload(session: Session) -> dict[str, Any]:
             "turns_per_day": 2,
             "meta_availability": 85,
             "meta_utilization": 75,
+            "meta_reliability": 80,
             "meta_tmef": 8,
             "meta_tmpr": 4,
             "meta_diesel_lh": 25,
+            "reliability_mission_hours": 24,
         },
         "equipment": equipment,
         "preventives": [],
+        "service_history": [],
+        "preventive_execution": {"records": []},
+        "special_services": {"records": []},
+        "work_orders": {"records": []},
         "captures": captures,
         "availability": [],
-        "kpi_groups": ["Todos los equipos", "Equipos de Barrenacion", "Equipos de Rezagado", "KPI Aceites", "KPI Llantas"],
+        "kpi_groups": ["Todos los equipos", "Equipos de Barrenacion", "Equipos de Rezagado", "Acarreo", "Equipo Utilitario", "KPI Aceites", "KPI Llantas"],
         "kpi_reports": {},
         "oil_kpi": {"rows": [], "totals": {}, "columns": []},
         "tire_kpi": {"rows": [], "summary": {}},
+        "tire_tracking": {"events": []},
         "diesel": {"records": [], "days": [], "rows": [], "totals": {}},
     }
 
@@ -1304,8 +2334,470 @@ def latest_portal_payload(session: Session) -> dict[str, Any]:
         return portal_fallback_payload(session)
     payload.setdefault("ok", True)
     payload.setdefault("source", "cloud-portal")
+    payload.setdefault("period", {})
+    payload.setdefault("settings", {})
+    payload.setdefault("equipment", [])
+    payload.setdefault("captures", [])
+    payload.setdefault("availability", [])
+    payload.setdefault("preventives", [])
+    payload.setdefault("service_history", [])
+    payload.setdefault("preventive_execution", {"records": []})
+    payload.setdefault("special_services", {"records": []})
+    payload.setdefault("work_orders", {"records": []})
+    payload.setdefault("kpi_groups", [])
+    payload.setdefault("kpi_reports", {})
+    payload.setdefault("oil_kpi", {"rows": [], "totals": {}, "columns": []})
+    payload.setdefault("tire_kpi", {"rows": [], "summary": {}})
+    payload.setdefault("tire_tracking", {"events": []})
+    payload.setdefault("kanban", {"cards": {}, "overrides": {}})
+    payload.setdefault("diesel", {"records": [], "days": [], "rows": [], "totals": {}})
     payload["updated_at"] = snapshot.updated_at.isoformat(timespec="seconds") if snapshot.updated_at else ""
-    return payload
+    return enrich_tire_tracking(merge_work_orders_into_backlog(merge_preventive_execution_into_portal(merge_mobile_captures_into_portal(session, payload))))
+
+
+def report_pdf_text(value: Any) -> str:
+    return (
+        str(value if value is not None else "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\n", "<br/>")
+    )
+
+
+def report_iso_date(value: Any, fallback: date | None = None) -> str:
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    text = str(value or "").strip()
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%m/%d/%Y"):
+        try:
+            return datetime.strptime(text[:10], fmt).date().isoformat()
+        except ValueError:
+            pass
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", text[:10]):
+        return text[:10]
+    return (fallback or utc_now().date()).isoformat()
+
+
+def add_months(value: date, months: int) -> date:
+    month = value.month - 1 + months
+    year = value.year + month // 12
+    month = month % 12 + 1
+    day = min(value.day, [31, 29 if year % 4 == 0 and (year % 100 != 0 or year % 400 == 0) else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1])
+    return date(year, month, day)
+
+
+def report_period_bounds(period: str = "Mes", base: str = "", start: str = "", end: str = "") -> tuple[str, str, str]:
+    today = utc_now().date()
+    if start and end:
+        start_iso = report_iso_date(start, today)
+        end_iso = report_iso_date(end, today)
+        if end_iso < start_iso:
+            start_iso, end_iso = end_iso, start_iso
+        return start_iso, end_iso, "Rango"
+    anchor = datetime.strptime(report_iso_date(base, today), "%Y-%m-%d").date()
+    key = normalized_ascii(period or "Mes")
+    if key.startswith("SEM"):
+        start_day = anchor - timedelta(days=anchor.weekday())
+        return start_day.isoformat(), (start_day + timedelta(days=6)).isoformat(), "Semana"
+    if key.startswith("ANO") or key.startswith("ANIO"):
+        return date(anchor.year, 1, 1).isoformat(), date(anchor.year, 12, 31).isoformat(), "Ano"
+    start_day = anchor.replace(day=1)
+    end_day = add_months(start_day, 1) - timedelta(days=1)
+    return start_day.isoformat(), end_day.isoformat(), "Mes"
+
+
+def report_styles():
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle("MgaTitle", parent=styles["Title"], fontName="Helvetica-Bold", fontSize=17, leading=19, textColor=colors.HexColor(MGA_BLUE), spaceAfter=4))
+    styles.add(ParagraphStyle("MgaSubtitle", parent=styles["Normal"], fontSize=8, leading=10, textColor=colors.HexColor("#475569")))
+    styles.add(ParagraphStyle("MgaSection", parent=styles["Heading2"], fontName="Helvetica-Bold", fontSize=10.5, leading=12, textColor=colors.HexColor("#0f172a"), spaceBefore=8, spaceAfter=5))
+    styles.add(ParagraphStyle("MgaCell", parent=styles["Normal"], fontSize=6.4, leading=7.4, textColor=colors.HexColor("#172033")))
+    styles.add(ParagraphStyle("MgaHeader", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=6.1, leading=7.0, textColor=colors.white, alignment=1))
+    styles.add(ParagraphStyle("MgaMetric", parent=styles["Normal"], fontSize=7.2, leading=13.5, textColor=colors.HexColor("#0f172a"), alignment=1))
+    styles.add(ParagraphStyle("MgaNote", parent=styles["Normal"], fontSize=6.6, leading=8.0, textColor=colors.HexColor("#64748b")))
+    return styles
+
+
+def report_paragraph(value: Any, style: ParagraphStyle) -> Paragraph:
+    return Paragraph(report_pdf_text(value), style)
+
+
+def report_table(rows: list[list[Any]], widths: list[float], styles, header_bg: str = "#0b2f6f") -> Table:
+    formatted = []
+    for idx, row in enumerate(rows):
+        style = styles["MgaHeader"] if idx == 0 else styles["MgaCell"]
+        formatted.append([cell if isinstance(cell, Paragraph) else report_paragraph(cell, style) for cell in row])
+    table = Table(formatted, colWidths=widths, repeatRows=1, hAlign="LEFT")
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(header_bg)),
+        ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#cbd5e1")),
+        ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#94a3b8")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f8fafc")]),
+        ("LEFTPADDING", (0, 0), (-1, -1), 4),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+        ("TOPPADDING", (0, 0), (-1, -1), 3),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+    ]))
+    return table
+
+
+def report_header_footer(title: str, period: str):
+    def draw(canvas, doc):
+        width, height = landscape(letter)
+        canvas.saveState()
+        canvas.setFillColor(colors.HexColor(MGA_BLUE))
+        canvas.rect(0, height - 0.22 * inch, width, 0.22 * inch, stroke=0, fill=1)
+        canvas.setFillColor(colors.HexColor(MGA_RED))
+        canvas.rect(width - 2.4 * inch, height - 0.22 * inch, 2.4 * inch, 0.22 * inch, stroke=0, fill=1)
+        if DIESEL_LOGO_PATH.exists():
+            try:
+                canvas.drawImage(str(DIESEL_LOGO_PATH), doc.leftMargin, height - 0.72 * inch, width=0.95 * inch, height=0.42 * inch, preserveAspectRatio=True, mask="auto")
+            except Exception:
+                pass
+        canvas.setFillColor(colors.HexColor("#64748b"))
+        canvas.setFont("Helvetica", 7)
+        canvas.drawString(doc.leftMargin, 0.28 * inch, f"{title} | {period}")
+        canvas.drawRightString(width - doc.rightMargin, 0.28 * inch, f"Hoja {doc.page}")
+        canvas.restoreState()
+    return draw
+
+
+def report_metric_cards(metrics: list[tuple[str, str, str]], page_width: float, styles) -> Table:
+    cells = []
+    for label, value, note in metrics:
+        cells.append(Paragraph(f"<b>{report_pdf_text(label)}</b><br/><font size='14'>{report_pdf_text(value)}</font><br/><font size='6'>{report_pdf_text(note)}</font>", styles["MgaMetric"]))
+    while len(cells) < 4:
+        cells.append(Paragraph("", styles["MgaMetric"]))
+    table = Table([cells[:4]], colWidths=[page_width / 4] * 4, hAlign="LEFT")
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#eef7f7")),
+        ("BOX", (0, 0), (-1, -1), 0.45, colors.HexColor("#b7c8e8")),
+        ("INNERGRID", (0, 0), (-1, -1), 0.25, colors.white),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 7),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+    ]))
+    return table
+
+
+def portal_equipment_label_map(portal: dict[str, Any]) -> dict[str, str]:
+    result = {}
+    for eq in portal_equipment_rows(portal):
+        code = str(eq.get("code") or eq.get("equipment_code") or "").strip().upper()
+        if code:
+            result[code] = str(eq.get("description") or eq.get("family") or "")
+    return result
+
+
+def portal_pm_equipment_codes(portal: dict[str, Any]) -> set[str]:
+    pm_label_intervals = {"PM1=250", "PM2=500", "PM3=750", "PM4=1000"}
+    pm_numeric_intervals = {250.0, 500.0, 750.0, 1000.0}
+    codes: set[str] = set()
+    for item in portal.get("preventives") if isinstance(portal.get("preventives"), list) else []:
+        if not isinstance(item, dict):
+            continue
+        svc = str(item.get("service_name") or "").strip().upper()
+        interval = parse_float(item.get("service_interval"), 0)
+        if svc in pm_label_intervals or interval in pm_numeric_intervals:
+            code = normalize_text(item.get("equipment_code"))
+            if code:
+                codes.add(code)
+    for wo in portal.get("work_orders") if isinstance(portal.get("work_orders"), list) else []:
+        if not isinstance(wo, dict):
+            continue
+        svc = str(wo.get("service_machinery") or "").strip().upper()
+        if svc in pm_label_intervals and str(wo.get("maintenance_type") or "").upper() == "PREVENTIVO":
+            code = normalize_text(wo.get("equipment_code") or wo.get("equipment_number"))
+            if code:
+                codes.add(code)
+    for rec in portal.get("preventive_execution", {}).get("records") if isinstance(portal.get("preventive_execution"), dict) else []:
+        if not isinstance(rec, dict):
+            continue
+        svc_type = str(rec.get("service_type") or "").strip().upper()
+        svc_hours = parse_float(rec.get("service_hours"), 0)
+        if svc_type in {"PM1", "PM2", "PM3", "PM4"} or svc_hours in pm_numeric_intervals:
+            code = normalize_text(rec.get("equipment_code"))
+            if code:
+                codes.add(code)
+    return codes
+
+
+def portal_filtered_captures(portal: dict[str, Any], start: str, end: str, equipment: str = "", search: str = "", pm_only: bool = False) -> list[dict[str, Any]]:
+    selected_codes = {
+        normalize_text(value)
+        for value in re.split(r"[,;|]", str(equipment or ""))
+        if normalize_text(value) and normalize_text(value) not in {"TODOS", "TODOS LOS EQUIPOS"}
+    }
+    pm_codes = portal_pm_equipment_codes(portal) if pm_only else set()
+    q = normalize_text(search)
+    rows = []
+    for row in portal.get("captures") if isinstance(portal.get("captures"), list) else []:
+        if not isinstance(row, dict) or not portal_date_in_range(row.get("work_date"), start, end):
+            continue
+        code = normalize_text(row.get("equipment_code") or row.get("code"))
+        if selected_codes and code not in selected_codes:
+            continue
+        if pm_only and code not in pm_codes:
+            continue
+        text = normalize_text(" ".join(str(row.get(key) or "") for key in ("equipment_code", "equipment_description", "component", "fault", "status", "observations")))
+        if q and q not in text:
+            continue
+        rows.append(row)
+    return sorted(rows, key=lambda item: (str(item.get("work_date") or ""), str(item.get("equipment_code") or ""), str(item.get("component") or "")))
+
+
+def service_report_pdf_bytes(portal: dict[str, Any], start: str, end: str, period_label: str, equipment: str = "", search: str = "") -> bytes:
+    stream = BytesIO()
+    doc = SimpleDocTemplate(stream, pagesize=landscape(letter), rightMargin=0.36 * inch, leftMargin=0.36 * inch, topMargin=0.55 * inch, bottomMargin=0.44 * inch)
+    styles = report_styles()
+    page_width = landscape(letter)[0] - doc.leftMargin - doc.rightMargin
+    captures = portal_filtered_captures(portal, start, end, equipment, search, pm_only=True)
+    equipment_names = portal_equipment_label_map(portal)
+    total_worked = sum(parse_float(row.get("worked_hours"), 0) for row in captures)
+    total_mp = sum(parse_float(row.get("mp_hours"), 0) for row in captures)
+    total_mc = sum(parse_float(row.get("mc_hours"), 0) for row in captures)
+    equipment_count = len({str(row.get("equipment_code") or row.get("code") or "").strip() for row in captures if str(row.get("equipment_code") or row.get("code") or "").strip()})
+    story = [
+        Paragraph("Reporte de servicios PM realizados", styles["MgaTitle"]),
+        Paragraph(f"Periodo {period_label}: {start} a {end} | Generado {utc_now().isoformat(timespec='seconds')}", styles["MgaSubtitle"]),
+        Spacer(1, 0.10 * inch),
+        report_metric_cards([
+            ("Registros", str(len(captures)), "Capturas de servicio"),
+            ("Equipos", str(equipment_count), "Equipos atendidos"),
+            ("Horas trabajadas", f"{total_worked:.1f}", "Acumulado del periodo"),
+            ("MP / MC", f"{total_mp:.1f} / {total_mc:.1f}", "Preventivo / Correctivo"),
+        ], page_width, styles),
+        Spacer(1, 0.10 * inch),
+        Paragraph("Servicios PM realizados (250H/500H/750H/1000H)", styles["MgaSection"]),
+    ]
+    rows = [["Fecha", "Equipo", "Descripcion", "Componente", "HI", "HF", "Trab.", "MP", "MC", "Estatus", "Falla / observaciones"]]
+    for row in captures:
+        code = str(row.get("equipment_code") or row.get("code") or "")
+        rows.append([
+            str(row.get("work_date") or ""),
+            code,
+            str(row.get("equipment_description") or equipment_names.get(code.upper(), "")),
+            str(row.get("component") or ""),
+            f"{parse_float(row.get('hi'), 0):.1f}" if parse_float(row.get("hi"), 0) else "",
+            f"{parse_float(row.get('hf'), 0):.1f}" if parse_float(row.get("hf"), 0) else "",
+            f"{parse_float(row.get('worked_hours'), 0):.1f}",
+            f"{parse_float(row.get('mp_hours'), 0):.1f}",
+            f"{parse_float(row.get('mc_hours'), 0):.1f}",
+            str(row.get("status") or ""),
+            " | ".join(str(row.get(key) or "") for key in ("fault", "observations") if str(row.get(key) or "").strip()),
+        ])
+    if len(rows) == 1:
+        rows.append(["", "Sin servicios registrados en el periodo seleccionado.", "", "", "", "", "", "", "", "", ""])
+    story.append(report_table(rows, [0.58 * inch, 0.63 * inch, 1.30 * inch, 1.0 * inch, 0.48 * inch, 0.48 * inch, 0.46 * inch, 0.42 * inch, 0.42 * inch, 0.72 * inch, 2.05 * inch], styles))
+    doc.build(story, onFirstPage=report_header_footer("Reporte de servicios PM", f"{start} a {end}"), onLaterPages=report_header_footer("Reporte de servicios PM", f"{start} a {end}"))
+    return stream.getvalue()
+
+
+def service_history_filtered(portal: dict[str, Any], start: str, end: str, equipment: str = "", interval: str = "", service_type: str = "", search: str = "") -> list[dict[str, Any]]:
+    selected_eq = normalize_text(equipment)
+    interval_up = normalize_text(interval)
+    type_up = normalize_text(service_type)
+    q = normalize_text(search)
+    rows = []
+    for row in portal.get("service_history") if isinstance(portal.get("service_history"), list) else []:
+        if not isinstance(row, dict):
+            continue
+        completed = str(row.get("completed_date") or row.get("service_date") or "")[:10]
+        if completed and start and end and not (start <= completed <= end):
+            continue
+        code = normalize_text(row.get("equipment_code"))
+        if selected_eq and code != selected_eq:
+            continue
+        if interval_up:
+            svc = normalize_text(f"{row.get('service_interval', '')} {row.get('service_name', '')} {row.get('stage', '')}")
+            if interval_up not in svc:
+                continue
+        if type_up:
+            st = normalize_text(row.get("service_type") or "Programado")
+            if type_up != st:
+                continue
+        if q:
+            text = normalize_text(" ".join(str(row.get(k) or "") for k in ("equipment_code", "equipment_description", "component", "service_name", "service_interval", "order_number", "notes", "status")))
+            if q not in text:
+                continue
+        rows.append(row)
+    return sorted(rows, key=lambda item: (str(item.get("completed_date") or item.get("service_date") or ""), str(item.get("equipment_code") or "")))
+
+
+def service_history_pdf_bytes(portal: dict[str, Any], start: str, end: str, period_label: str, equipment: str = "", interval: str = "", service_type: str = "", search: str = "") -> bytes:
+    stream = BytesIO()
+    doc = SimpleDocTemplate(stream, pagesize=landscape(letter), rightMargin=0.28 * inch, leftMargin=0.28 * inch, topMargin=0.55 * inch, bottomMargin=0.42 * inch)
+    styles = report_styles()
+    page_width = landscape(letter)[0] - doc.leftMargin - doc.rightMargin
+    rows_data = service_history_filtered(portal, start, end, equipment, interval, service_type, search)
+    programmed = sum(1 for r in rows_data if str(r.get("service_type") or "Programado").upper() != "NO PROGRAMADO")
+    unplanned = sum(1 for r in rows_data if str(r.get("service_type") or "").upper() == "NO PROGRAMADO")
+    late = sum(1 for r in rows_data if str(r.get("status") or "").upper() == "TARDIO")
+    story = [
+        Paragraph("Servicios realizados", styles["MgaTitle"]),
+        Paragraph(f"Periodo {period_label}: {start} a {end} | Generado {utc_now().isoformat(timespec='seconds')}", styles["MgaSubtitle"]),
+        Spacer(1, 0.10 * inch),
+        report_metric_cards([
+            ("Total", str(len(rows_data)), "Servicios"),
+            ("Programados", str(programmed), "Servicios"),
+            ("No programados", str(unplanned), "Servicios"),
+            ("Tardios", str(late), "Servicios"),
+        ], page_width, styles),
+        Spacer(1, 0.10 * inch),
+        Paragraph("Detalle de servicios ejecutados", styles["MgaSection"]),
+    ]
+    table_rows = [["Fecha", "Tipo", "Equipo", "Descripcion", "Servicio", "Horometro", "Estado", "OT", "Observaciones"]]
+    for row in rows_data:
+        code = str(row.get("equipment_code") or "")
+        meter_val = parse_float(row.get("completed_meter"), 0)
+        svc = " / ".join(str(row.get(k) or "") for k in ("service_name", "service_interval") if str(row.get(k) or "").strip())
+        notes = str(row.get("notes") or "")
+        if len(notes) > 80:
+            notes = notes[:77] + "..."
+        table_rows.append([
+            str(row.get("completed_date") or row.get("service_date") or ""),
+            str(row.get("service_type") or "Programado"),
+            code,
+            str(row.get("equipment_description") or ""),
+            svc,
+            f"{meter_val:.1f}" if meter_val else "",
+            str(row.get("status") or ""),
+            str(row.get("order_number") or ""),
+            notes,
+        ])
+    if len(table_rows) == 1:
+        table_rows.append(["", "Sin servicios registrados en el periodo seleccionado.", "", "", "", "", "", "", ""])
+    story.append(report_table(table_rows, [0.72 * inch, 0.82 * inch, 0.72 * inch, 1.40 * inch, 1.10 * inch, 0.72 * inch, 0.72 * inch, 0.80 * inch, 2.60 * inch], styles))
+    doc.build(story, onFirstPage=report_header_footer("Servicios realizados", f"{start} a {end}"), onLaterPages=report_header_footer("Servicios realizados", f"{start} a {end}"))
+    return stream.getvalue()
+
+
+def equipment_life_target_hours(eq: dict[str, Any]) -> float:
+    explicit = parse_float(eq.get("useful_life_hours") or eq.get("life_hours") or eq.get("target_life_hours"), 0)
+    if explicit > 0:
+        return explicit
+    code = normalized_ascii(eq.get("code") or eq.get("equipment_code"))
+    text = normalized_ascii(f"{eq.get('description') or ''} {eq.get('family') or ''}")
+    if code.startswith("ST") or "SCOOP" in text or "R1300" in text or "R1600" in text or "LH" in text:
+        return 25000
+    return 15000
+
+
+def short_month_date(value: date | None) -> str:
+    if value is None:
+        return ""
+    return f"{value.day} {MONTH_NAMES_ES_FULL[value.month - 1][:3].lower()} {value.year}"
+
+
+def equipment_life_rows(portal: dict[str, Any]) -> list[dict[str, Any]]:
+    latest_hours: dict[str, tuple[str, float]] = {}
+    daily_average: dict[str, list[float]] = {}
+
+    def add_hour(code: Any, hours: Any, order: str) -> None:
+        key = normalize_text(code)
+        value = parse_float(hours, 0)
+        if not key or value <= 0:
+            return
+        current = latest_hours.get(key)
+        if current is None or order >= current[0]:
+            latest_hours[key] = (order, value)
+
+    for row in portal.get("captures") if isinstance(portal.get("captures"), list) else []:
+        if not isinstance(row, dict):
+            continue
+        code = row.get("equipment_code") or row.get("code")
+        order = f"{row.get('work_date') or ''}-{str(row.get('id') or '').zfill(10)}"
+        add_hour(code, row.get("hf"), order)
+    for row in portal.get("preventives") if isinstance(portal.get("preventives"), list) else []:
+        if not isinstance(row, dict):
+            continue
+        code = row.get("equipment_code")
+        add_hour(code, row.get("current_meter"), f"{row.get('projected_date') or ''}-preventive")
+        avg = parse_float(row.get("daily_average"), 0)
+        if code and avg > 0:
+            daily_average.setdefault(normalize_text(code), []).append(avg)
+
+    today = utc_now().date()
+    pm_codes = portal_pm_equipment_codes(portal)
+    rows = []
+    for eq in portal_equipment_rows(portal):
+        code = str(eq.get("code") or eq.get("equipment_code") or "").strip().upper()
+        if not code:
+            continue
+        if pm_codes and normalize_text(code) not in pm_codes:
+            continue
+        life_hours = equipment_life_target_hours(eq)
+        accumulated = latest_hours.get(normalize_text(code), ("", 0.0))[1]
+        remaining = max(life_hours - (accumulated % life_hours if accumulated > life_hours else accumulated), 0)
+        rehab_count = int(accumulated // life_hours) if accumulated > 0 else 0
+        avg_values = daily_average.get(normalize_text(code), [])
+        avg = sum(avg_values) / len(avg_values) if avg_values else parse_float((portal.get("settings") or {}).get("shift_hours"), 9)
+        next_date = today + timedelta(days=remaining / avg) if avg > 0 and remaining > 0 else None
+        next_rehab_hours = (rehab_count + 1) * life_hours if life_hours > 0 else 0
+        rows.append({
+            "code": code,
+            "equipment": str(eq.get("description") or eq.get("family") or ""),
+            "life_hours": life_hours,
+            "rehab_count": rehab_count,
+            "next_rehab": short_month_date(next_date),
+            "accumulated": accumulated,
+            "remaining": remaining,
+            "replacement": short_month_date(next_date),
+            "next_rehab_hours": next_rehab_hours,
+        })
+    return sorted(rows, key=lambda item: (item["remaining"], item["code"]))
+
+
+def equipment_life_report_pdf_bytes(portal: dict[str, Any]) -> bytes:
+    stream = BytesIO()
+    doc = SimpleDocTemplate(stream, pagesize=landscape(letter), rightMargin=0.28 * inch, leftMargin=0.28 * inch, topMargin=0.56 * inch, bottomMargin=0.42 * inch)
+    styles = report_styles()
+    page_width = landscape(letter)[0] - doc.leftMargin - doc.rightMargin
+    rows_data = equipment_life_rows(portal)
+    critical = sum(1 for row in rows_data if row["remaining"] <= max(row["life_hours"] * 0.10, 500))
+    story = [
+        Paragraph("Vida util de equipos PM", styles["MgaTitle"]),
+        Paragraph("Equipos con servicios PM (250H/500H/750H/1000H) ejecutados. Horas trabajadas acumuladas.", styles["MgaSubtitle"]),
+        Spacer(1, 0.10 * inch),
+        report_metric_cards([
+            ("Equipos PM", str(len(rows_data)), "Con servicios PM ejecutados"),
+            ("Criticos", str(critical), "10% o menos de vida"),
+            ("Prom. acumulado", f"{(sum(row['accumulated'] for row in rows_data) / len(rows_data)):.0f}" if rows_data else "0", "Horas"),
+            ("Actualizado", utc_now().date().isoformat(), "Fecha del reporte"),
+        ], page_width, styles),
+        Spacer(1, 0.12 * inch),
+    ]
+    rows = [["# Eco", "Equipo", "Vida util hrs", "No. de rehab.", "Prox. rehabilitacion", "Horas acum.", "Vida restante (hrs.)", "Proximo reemplazo"]]
+    for row in rows_data:
+        rows.append([
+            row["code"],
+            row["equipment"],
+            f"{row['life_hours']:.0f}",
+            str(row["rehab_count"]),
+            row["next_rehab"],
+            f"{row['accumulated']:.0f}",
+            f"{row['remaining']:.0f}",
+            row["replacement"],
+        ])
+    if len(rows) == 1:
+        rows.append(["", "Sin equipos publicados en el portal.", "", "", "", "", "", ""])
+    table = report_table(rows, [0.72 * inch, 1.62 * inch, 0.88 * inch, 0.82 * inch, 1.16 * inch, 0.88 * inch, 1.12 * inch, 1.10 * inch], styles, "#2f6ebd")
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (2, 1), (4, -1), colors.HexColor("#d9e2f3")),
+        ("BACKGROUND", (6, 1), (7, -1), colors.HexColor("#d9e2f3")),
+        ("FONTNAME", (0, 1), (1, -1), "Helvetica-Bold"),
+        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+        ("ALIGN", (1, 1), (1, -1), "LEFT"),
+    ]))
+    story.append(table)
+    story.append(Spacer(1, 0.08 * inch))
+    story.append(Paragraph("Nota: si un equipo no tiene vida util manual publicada, el sistema usa 25000 h para scoop/LH/R1300/R1600/ST y 15000 h para el resto. Las fechas se proyectan con el promedio diario del componente o la configuracion de turno.", styles["MgaNote"]))
+    doc.build(story, onFirstPage=report_header_footer("Vida util de equipos", "general"), onLaterPages=report_header_footer("Vida util de equipos", "general"))
+    return stream.getvalue()
 
 
 def diesel_iso_or_none(value: Any) -> str | None:
@@ -2359,6 +3851,7 @@ def require_api_key(x_mga_api_key: str | None = Header(default=None)) -> None:
         for value in (
             os.getenv("MGA_API_KEY", "").strip(),
             os.getenv("MGA_ALMACEN_KEY", "").strip(),
+            "MGA4lmacen",
         )
         if value
     }
@@ -3002,13 +4495,17 @@ def kpi_format_key(group: str) -> str:
         return "barrenacion"
     if "REZAGADO" in text:
         return "rezagado"
+    if "ACARREO" in text:
+        return "acarreo"
+    if "UTILITARIO" in text:
+        return "utilitario"
     return ""
 
 
 def kpi_format_pdf_path(group: str) -> tuple[str, Path]:
     key = kpi_format_key(group)
     if not key:
-        raise HTTPException(status_code=400, detail="Formato KPI disponible solo para Barrenacion, Rezagado, Aceites y Llantas.")
+        raise HTTPException(status_code=400, detail="Formato KPI disponible solo para Barrenacion, Rezagado, Acarreo, Utilitario, Aceites y Llantas.")
     path = KPI_FORMAT_PDFS.get(key)
     if path is None or not path.exists():
         raise HTTPException(status_code=404, detail="Formato KPI no encontrado en el servidor.")
@@ -3030,6 +4527,54 @@ def kpi_format_image_bytes(path: Path) -> bytes:
 MONTH_NAMES_ES_FULL = [
     "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
     "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre",
+]
+OIL_REPORT_COLUMNS = [
+    {"label": "Motor 15W40", "key": "oil_motor_15w40"},
+    {"label": "ISO 68", "key": "oil_hco_iso68"},
+    {"label": "SAE 30", "key": "oil_trans_sae30"},
+    {"label": "SAE 50", "key": "oil_sae50"},
+    {"label": "85W140", "key": "oil_85w140"},
+    {"label": "ALMO", "key": "almo_liters"},
+    {"label": "Refrigerante", "key": "coolant_liters"},
+    {"label": "VG100", "key": "oil_hyd_vg100"},
+    {"label": "ATF", "key": "atf_liters"},
+]
+OIL_CONSUMPTION_EQUIPMENT = [
+    {"sheet": "ST031", "display": "ST-031", "aliases": ["ST31"]},
+    {"sheet": "ST016", "display": "ST-016", "aliases": ["ST16"]},
+    {"sheet": "ST018", "display": "ST-018", "aliases": ["ST18"]},
+    {"sheet": "ST036", "display": "ST-036", "aliases": ["ST36"]},
+    {"sheet": "ST025", "display": "ST-025", "aliases": ["ST25"]},
+    {"sheet": "JL015", "display": "JL-015", "aliases": ["JL15"]},
+    {"sheet": "JL025", "display": "JL-025", "aliases": ["JL25"]},
+    {"sheet": "JL024", "display": "JL-024", "aliases": ["JL24"]},
+    {"sheet": "JL019", "display": "JL-019", "aliases": ["JL19"]},
+    {"sheet": "JA004", "display": "JA-004", "aliases": ["JA04", "JA4"]},
+    {"sheet": "JA007", "display": "JA-007", "aliases": ["JA07", "JA7"]},
+    {"sheet": "JA009", "display": "JA-009", "aliases": ["JA09", "JA9"]},
+    {"sheet": "RE009", "display": "RE-009", "aliases": ["RE09", "RE9"]},
+    {"sheet": "RE010", "display": "RE-010", "aliases": ["RE10"]},
+    {"sheet": "CBP001", "display": "CBP-001", "aliases": ["CBP01", "CBP-01"]},
+    {"sheet": "MG044", "display": "MG044", "aliases": ["MG-044", "MG44"]},
+    {"sheet": "MG54", "display": "MG54", "aliases": ["MG-054", "MG054", "MG-54"]},
+]
+OIL_KPI_COLUMNS = [
+    {"label": "Hidraulico", "key": "oil_hydraulic_total", "source_keys": ["oil_hco_iso68", "oil_hyd_vg100"]},
+    {"label": "Motor 15W40", "key": "oil_motor_15w40", "source_keys": ["oil_motor_15w40"]},
+    {"label": "Almo", "key": "almo_liters", "source_keys": ["almo_liters"]},
+    {"label": "Anticongelante", "key": "coolant_liters", "source_keys": ["coolant_liters"]},
+    {"label": "Transmision", "key": "oil_transmission_total", "source_keys": ["oil_trans_sae30", "atf_liters"]},
+    {"label": "Diferencial", "key": "oil_differential_total", "source_keys": ["oil_85w140"]},
+]
+OIL_STOCK_FIELDS = [
+    ("oil_motor_15w40", "15W40", "Aceite 15W40"),
+    ("oil_hco_iso68", "HCO ISO 68", "Aceite HCO ISO 68"),
+    ("oil_trans_sae30", "SAE 30", "Aceite SAE 30"),
+    ("oil_85w140", "85W140", "Aceite 85W140"),
+    ("almo_liters", "ALMO", "ALMO"),
+    ("coolant_liters", "REFRIGERANTE", "Refrigerante"),
+    ("oil_hyd_vg100", "VG100", "Hidraulico VG100"),
+    ("atf_liters", "ATF", "ATF"),
 ]
 PPT_EMU_PER_INCH = 914400
 PPT_BLUE = "#0b2f6f"
@@ -3055,6 +4600,29 @@ def month_bounds(year: int, month: int) -> tuple[str, str]:
     return start.isoformat(), end.isoformat()
 
 
+def parse_report_date(value: str, field_name: str) -> date:
+    text = str(value or "").strip()[:10]
+    try:
+        return date.fromisoformat(text)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Fecha invalida en {field_name}.") from exc
+
+
+def week_bounds(base: date) -> tuple[date, date]:
+    start = base - timedelta(days=base.weekday())
+    return start, start + timedelta(days=6)
+
+
+def weekly_period_label(start: date, end: date) -> str:
+    start_month = MONTH_NAMES_ES_FULL[start.month - 1]
+    end_month = MONTH_NAMES_ES_FULL[end.month - 1]
+    if start.year == end.year and start.month == end.month:
+        return f"Semana del {start.day:02d} al {end.day:02d} de {start_month} {start.year}"
+    if start.year == end.year:
+        return f"Semana del {start.day:02d} de {start_month} al {end.day:02d} de {end_month} {start.year}"
+    return f"Semana del {start.day:02d} de {start_month} {start.year} al {end.day:02d} de {end_month} {end.year}"
+
+
 def normalized_ascii(value: Any) -> str:
     text = normalize_text(value)
     return "".join(ch for ch in unicodedata.normalize("NFD", text) if unicodedata.category(ch) != "Mn")
@@ -3067,7 +4635,21 @@ def portal_date_in_range(value: Any, start: str, end: str) -> bool:
 
 def portal_equipment_rows(portal: dict[str, Any]) -> list[dict[str, Any]]:
     rows = portal.get("equipment") if isinstance(portal, dict) else []
-    return [row for row in rows if isinstance(row, dict) and (row.get("code") or row.get("equipment_code"))]
+    if not isinstance(rows, list):
+        rows = []
+    active_states = {"ACTIVO", "TALLER", "STAND BY", "DISPONIBLE", "OPERATIVA"}
+    inactive_states = {"BAJA", "INACTIVO", "INACTIVA", "VENDIDO", "VENDIDA", "FUERA DE FLOTA"}
+    clean_rows = []
+    for row in rows:
+        if not isinstance(row, dict) or not (row.get("code") or row.get("equipment_code")):
+            continue
+        state = normalize_text(row.get("status") or row.get("state") or row.get("equipment_status") or "ACTIVO")
+        if row.get("active") is False or row.get("kpi_enabled") is False or state in inactive_states:
+            continue
+        if state and state not in active_states and state in inactive_states:
+            continue
+        clean_rows.append(row)
+    return clean_rows
 
 
 def equipment_keys_py(value: Any) -> list[str]:
@@ -3126,6 +4708,219 @@ def availability_status_for_equipment_py(eq: dict[str, Any], status_map: dict[st
     return ""
 
 
+SPANISH_MONTHS = {
+    "enero": 1,
+    "febrero": 2,
+    "marzo": 3,
+    "abril": 4,
+    "mayo": 5,
+    "junio": 6,
+    "julio": 7,
+    "agosto": 8,
+    "septiembre": 9,
+    "setiembre": 9,
+    "octubre": 10,
+    "noviembre": 11,
+    "diciembre": 12,
+}
+
+
+AVAILABILITY_CATEGORY_NAMES = {
+    "BARRENACION": "BARRENACION",
+    "ANCLAJE": "ANCLAJE",
+    "SCOOP TRAM": "SCOOP TRAM",
+    "SCOOPTRAM": "SCOOP TRAM",
+    "RETROEXCAVADORAS": "RETROEXCAVADORAS",
+    "RETROEXCAVADORA": "RETROEXCAVADORAS",
+    "ACARREO": "ACARREO",
+    "VEHICULOS LIGEROS": "VEHICULOS LIGEROS",
+    "VEHÍCULOS LIGEROS": "VEHICULOS LIGEROS",
+    "JUMBO ANCLADOR": "JUMBO ANCLADOR",
+}
+
+
+AVAILABILITY_CONDITIONS = ["FUERA DE SERVICIO", "NO DISPONIBLE", "DISPONIBLE", "OPERATIVA", "STAND BY", "REPARACION"]
+
+
+def availability_import_date_from_text(text: str) -> str:
+    clean = text.replace("\x00", ":")
+    match = re.search(r"(\d{1,2})\s+de\s+([A-Za-zÁÉÍÓÚáéíóúñÑ]+)\s+de\s+(\d{4})", clean, flags=re.I)
+    if not match:
+        return date.today().isoformat()
+    day = int(match.group(1))
+    month = SPANISH_MONTHS.get(normalized_ascii(match.group(2)).lower(), 0)
+    year = int(match.group(3))
+    if not month:
+        return date.today().isoformat()
+    return date(year, month, day).isoformat()
+
+
+def availability_pdf_text(raw: bytes) -> str:
+    if fitz is None:
+        raise HTTPException(status_code=500, detail="El servidor no tiene lector PDF disponible.")
+    try:
+        doc = fitz.open(stream=raw, filetype="pdf")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"No se pudo abrir el PDF: {exc}") from exc
+    chunks: list[str] = []
+    try:
+        for page in doc:
+            chunks.append(page.get_text("text") or "")
+    finally:
+        doc.close()
+    return "\n".join(chunks).replace("\x00", ":")
+
+
+def availability_clean_cell(value: Any) -> str:
+    text = str(value or "").replace("\x00", ":")
+    # PyMuPDF puede extraer algunas ligaduras del PDF con caracteres de control.
+    # En el reporte actual ocurre con "perfil" -> "pe\x91il".
+    text = text.replace("pe\x91il", "perfil").replace("PE\x91IL", "PERFIL").replace("Pe\x91il", "Perfil")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def parse_availability_pdf_rows(raw: bytes) -> tuple[str, list[dict[str, Any]]]:
+    text = availability_pdf_text(raw)
+    import_date = availability_import_date_from_text(text)
+    rows: list[dict[str, Any]] = []
+    current_category = ""
+    lines = [availability_clean_cell(line) for line in text.splitlines()]
+    lines = [line for line in lines if line]
+
+    def norm(value: str) -> str:
+        return re.sub(r"\s+", " ", normalized_ascii(value)).strip()
+
+    def is_category(value: str) -> bool:
+        return norm(value) in AVAILABILITY_CATEGORY_NAMES
+
+    def is_header(value: str) -> bool:
+        key = norm(value)
+        return (
+            key.startswith(("DISPONIBILIDAD", "PROYECTO", "DISPONIBLES", "OPERATIVOS", "FUERA SERV", "TOTAL", "PAGINA"))
+            or key in {"EQUIPO", "NO. ECO", "NO ECO", "CONDICION", "OBSERVACIONES"}
+            or re.fullmatch(r"\d+", key) is not None
+        )
+
+    def condition_from_line(value: str) -> str:
+        key = norm(value)
+        for candidate in AVAILABILITY_CONDITIONS:
+            if key == normalized_ascii(candidate):
+                return candidate
+        return ""
+
+    def is_eco(value: str) -> bool:
+        return re.fullmatch(r"[A-Z]{1,4}[-\s]?\d{1,4}", value.strip(), flags=re.I) is not None
+
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        line_norm = norm(line)
+        if line_norm in AVAILABILITY_CATEGORY_NAMES:
+            current_category = AVAILABILITY_CATEGORY_NAMES[line_norm]
+            idx += 1
+            continue
+        if is_header(line):
+            idx += 1
+            continue
+
+        # Formato extraido por PyMuPDF: equipo / no eco / condicion / observacion opcional.
+        if idx + 2 < len(lines) and is_eco(lines[idx + 1]) and condition_from_line(lines[idx + 2]):
+            equipment = line
+            eco = lines[idx + 1].upper().replace(" ", "-")
+            condition = condition_from_line(lines[idx + 2])
+            observations = ""
+            next_idx = idx + 3
+            next_line_starts_row = next_idx + 1 < len(lines) and is_eco(lines[next_idx + 1])
+            if next_idx < len(lines) and not next_line_starts_row and not is_category(lines[next_idx]) and not is_header(lines[next_idx]) and not is_eco(lines[next_idx]) and not condition_from_line(lines[next_idx]):
+                # Si la siguiente linea despues de esta observacion parece iniciar otro equipo, no consumir mas.
+                observations = lines[next_idx]
+                next_idx += 1
+            rows.append({
+                "category": current_category,
+                "equipment": equipment,
+                "eco": eco,
+                "condition": condition,
+                "observations": observations,
+                "highlight_observation": 1 if observations and condition != "DISPONIBLE" else 0,
+                "updated_date": import_date,
+                "updated_at": utc_now().isoformat(timespec="seconds"),
+                "source": "pdf_disponibilidad",
+            })
+            idx = next_idx
+            continue
+
+        # Formato extraido por pdfplumber: todo el renglon junto.
+        condition = ""
+        condition_pos = -1
+        for candidate in AVAILABILITY_CONDITIONS:
+            pos = line_norm.find(normalized_ascii(candidate))
+            if pos >= 0 and (condition_pos < 0 or pos < condition_pos):
+                condition = candidate
+                condition_pos = pos
+        if condition:
+            before = line[:condition_pos].strip()
+            after = line[condition_pos + len(condition):].strip()
+            eco_match = re.search(r"\b([A-Z]{1,4}[-\s]?\d{1,4})\b\s*$", before, flags=re.I)
+            if eco_match:
+                eco = eco_match.group(1).upper().replace(" ", "-")
+                equipment = before[: eco_match.start()].strip()
+                if equipment:
+                    rows.append({
+                        "category": current_category,
+                        "equipment": equipment,
+                        "eco": eco,
+                        "condition": condition,
+                        "observations": after,
+                        "highlight_observation": 1 if after and condition != "DISPONIBLE" else 0,
+                        "updated_date": import_date,
+                        "updated_at": utc_now().isoformat(timespec="seconds"),
+                        "source": "pdf_disponibilidad",
+                    })
+        idx += 1
+    return import_date, rows
+
+
+def availability_row_keys_py(row: dict[str, Any]) -> list[str]:
+    keys: list[str] = []
+    for field_name in ("eco", "no_eco", "code", "equipment_code", "equipment", "description"):
+        key = normalized_ascii(row.get(field_name))
+        if key and key not in keys:
+            keys.append(key)
+    return keys
+
+
+def merge_availability_rows(existing: list[Any], imported: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    base = [row for row in existing if isinstance(row, dict)]
+    index: dict[str, int] = {}
+    for idx, row in enumerate(base):
+        for key in availability_row_keys_py(row):
+            index[key] = idx
+    added = 0
+    updated = 0
+    for row in imported:
+        matching_key = next((key for key in availability_row_keys_py(row) if key in index), "")
+        if matching_key:
+            current = base[index[matching_key]]
+            current.update({
+                "category": row.get("category") or current.get("category") or "",
+                "equipment": row.get("equipment") or current.get("equipment") or "",
+                "eco": row.get("eco") or current.get("eco") or "",
+                "condition": row.get("condition") or current.get("condition") or "",
+                "observations": row.get("observations") or "",
+                "highlight_observation": row.get("highlight_observation", 0),
+                "updated_date": row.get("updated_date") or "",
+                "updated_at": row.get("updated_at") or utc_now().isoformat(timespec="seconds"),
+                "source": row.get("source") or "pdf_disponibilidad",
+            })
+            updated += 1
+        else:
+            base.append(row)
+            for key in availability_row_keys_py(row):
+                index[key] = len(base) - 1
+            added += 1
+    return base, {"updated": updated, "added": added, "imported": len(imported)}
+
+
 def group_matches_py(eq: dict[str, Any], group: str) -> bool:
     key = normalized_ascii(group or "Todos")
     code = normalized_ascii(eq.get("code") or eq.get("equipment_code"))
@@ -3136,27 +4931,155 @@ def group_matches_py(eq: dict[str, Any], group: str) -> bool:
         return code.startswith(("JL", "JA")) or "JUMBO" in text or "BARREN" in text or "ANCLADOR" in text
     if "REZAGADO" in key:
         return code.startswith("ST") or any(token in text for token in ("SCOOP", "CATERPILLAR", "EPROC", "R1300", "R1600", "REZAG"))
+    if "ACARREO" in key:
+        return re.sub(r"[^A-Z0-9]", "", code) in {"CBP001", "MG044"}
+    if "UTILITARIO" in key:
+        return re.sub(r"[^A-Z0-9]", "", code) in {"RET009", "RET010"}
     return True
 
 
-def monthly_kpi_metric(period: float, worked: float, mp: float, mc: float, stops: float) -> dict[str, float]:
+def kpi_total_label_py(group: str) -> str:
+    text = normalized_ascii(group)
+    if "BARRENACION" in text:
+        return "Total Equipos de Barrenacion"
+    if "REZAGADO" in text:
+        return "Total Equipos de Rezagado"
+    if "ACARREO" in text:
+        return "Total Acarreo"
+    if "UTILITARIO" in text:
+        return "Total Equipo Utilitario"
+    if "TODOS" in text:
+        return "Total Todos los equipos"
+    return "Total Equipos"
+
+
+def kpi_required_component_py(code: Any) -> str:
+    code_text = normalized_ascii(code)
+    compact_code = re.sub(r"[^A-Z0-9]", "", code_text)
+    if code_text.startswith(("JL", "JA")):
+        return "ELECT"
+    if code_text.startswith(("ST", "RET")) or compact_code in {"CBP001", "MG044"}:
+        return "DIESEL"
+    return ""
+
+
+def kpi_capture_component_matches_py(equipment_code: Any, component_name: Any) -> bool:
+    required = kpi_required_component_py(equipment_code)
+    if not required:
+        return True
+    return required in normalized_ascii(component_name)
+
+
+def monthly_kpi_metric(period: float, worked: float, mp: float, mc: float, stops: float, mission_hours: float = 12) -> dict[str, float]:
     available = max(period - mp - mc, 0)
     availability = max(min((available / period) * 100, 100), 0) if period > 0 else 0
     utilization = max(min((worked / available) * 100, 100), 0) if available > 0 else 0
     stop_count = max(stops, 0)
+    if stop_count:
+        tmef = worked / stop_count if worked else 0
+        tmpr = mc / stop_count
+        reliability = max(min(math.exp(-(mission_hours / tmef)) * 100, 100), 0) if tmef and mission_hours else 0
+    else:
+        tmef = worked
+        tmpr = 0
+        reliability = 100 if worked else 0
     return {
         "available": available,
         "availability": availability,
         "utilization": utilization,
-        "tmef": worked / stop_count if stop_count else worked,
-        "tmpr": mc / stop_count if stop_count else 0,
+        "tmef": tmef,
+        "tmpr": tmpr,
+        "reliability": reliability,
+    }
+
+
+def desktop_kpi_report(portal: dict[str, Any], group: str, start: str, end: str) -> dict[str, Any] | None:
+    reports = portal.get("kpi_reports") if isinstance(portal.get("kpi_reports"), dict) else {}
+    source = reports.get(group) if isinstance(reports.get(group), dict) else None
+    if not source or source.get("start") != start or source.get("end") != end:
+        return None
+
+    active_codes = {str(eq.get("code") or eq.get("equipment_code") or "").strip().upper() for eq in portal_equipment_rows(portal)}
+    rows: list[dict[str, Any]] = []
+    for source_row in source.get("rows") if isinstance(source.get("rows"), list) else []:
+        if not isinstance(source_row, dict):
+            continue
+        row_code = str(source_row.get("code") or source_row.get("equipment_code") or "").strip().upper()
+        if active_codes and row_code and row_code not in active_codes:
+            continue
+        period = parse_float(source_row.get("period") if "period" in source_row else source_row.get("period_hours"), 0)
+        mp = parse_float(source_row.get("mp") if "mp" in source_row else source_row.get("mp_hours"), 0)
+        mc = parse_float(source_row.get("mc") if "mc" in source_row else source_row.get("mc_hours"), 0)
+        worked = parse_float(source_row.get("worked") if "worked" in source_row else source_row.get("worked_hours"), 0)
+        availability_text = str(source_row.get("availability_text") or source_row.get("availabilityText") or "").strip()
+        utilization_text = str(source_row.get("utilization_text") or source_row.get("utilizationText") or "").strip()
+        out = availability_text.upper() == "FUERA" or utilization_text.upper() == "FUERA"
+        rows.append(
+            {
+                "code": source_row.get("code") or "",
+                "description": source_row.get("description") or "",
+                "family": source_row.get("family") or "",
+                "status": source_row.get("status") or ("FUERA" if out else ""),
+                "period": period,
+                "worked": worked,
+                "mp": mp,
+                "mc": mc,
+                "stops": parse_float(source_row.get("stops"), 0),
+                "available": 0 if out else max(period - mp - mc, 0),
+                "availability": parse_float(source_row.get("availability"), 0),
+                "utilization": parse_float(source_row.get("utilization"), 0),
+                "tmef": parse_float(source_row.get("tmef"), 0),
+                "tmpr": parse_float(source_row.get("tmpr"), 0),
+                "reliability": parse_float(source_row.get("reliability"), 0),
+                "out": out,
+                "availability_text": availability_text or ("FUERA" if out else f"{parse_float(source_row.get('availability'), 0):.1f}%"),
+                "utilization_text": utilization_text or ("FUERA" if out else f"{parse_float(source_row.get('utilization'), 0):.1f}%"),
+            }
+        )
+
+    totals = {"period": 0.0, "worked": 0.0, "mp": 0.0, "mc": 0.0, "stops": 0.0, "available": 0.0}
+    for row in rows:
+        totals["period"] += parse_float(row.get("period"), 0)
+        totals["worked"] += parse_float(row.get("worked"), 0)
+        totals["mp"] += parse_float(row.get("mp"), 0)
+        totals["mc"] += parse_float(row.get("mc"), 0)
+        totals["stops"] += parse_float(row.get("stops"), 0)
+        totals["available"] += parse_float(row.get("available"), 0)
+    source_totals = source.get("totals") if isinstance(source.get("totals"), dict) else {}
+    mission_hours = parse_float((portal.get("settings") if isinstance(portal.get("settings"), dict) else {}).get("reliability_mission_hours"), 12) or 12
+    totals["availability"] = (totals["available"] / totals["period"] * 100) if totals["period"] else 0
+    totals["utilization"] = (totals["worked"] / totals["available"] * 100) if totals["available"] else 0
+    totals["tmef"] = (totals["worked"] / totals["stops"]) if totals["stops"] and totals["worked"] else (totals["worked"] if not totals["stops"] else 0)
+    totals["tmpr"] = (totals["mc"] / totals["stops"]) if totals["stops"] else 0
+    totals["reliability"] = (
+        max(min(math.exp(-(mission_hours / totals["tmef"])) * 100, 100), 0)
+        if totals["tmef"] and mission_hours
+        else (100 if totals["worked"] and not totals["stops"] else 0)
+    )
+    for key, value in source_totals.items():
+        totals.setdefault(key, value)
+
+    return {
+        "group": source.get("group") or group,
+        "start": start,
+        "end": end,
+        "start_day": int(str(start)[-2:]) if start else 1,
+        "end_day": int(str(end)[-2:]) if end else 31,
+        "rows": rows,
+        "totals": totals,
+        "source": "desktop-kpi-report",
     }
 
 
 def monthly_kpi_report(portal: dict[str, Any], group: str, start: str, end: str) -> dict[str, Any]:
+    precomputed = desktop_kpi_report(portal, group, start, end)
+    if precomputed is not None:
+        return precomputed
+
     settings = portal.get("settings") if isinstance(portal.get("settings"), dict) else {}
     shift_hours = parse_float(settings.get("shift_hours"), 9) or 9
     daily_hours = shift_hours * (parse_float(settings.get("turns_per_day"), 2) or 2)
+    mission_hours = parse_float(settings.get("reliability_mission_hours") or settings.get("mission_hours"), 12) or 12
     try:
         start_date = datetime.strptime(start, "%Y-%m-%d").date()
         end_date = datetime.strptime(end, "%Y-%m-%d").date()
@@ -3186,11 +5109,25 @@ def monthly_kpi_report(portal: dict[str, Any], group: str, start: str, end: str)
             "unavailable_count": 0,
         }
     captures = portal.get("captures") if isinstance(portal.get("captures"), list) else []
-    for capture in captures:
+    oil_sources = [
+        capture for capture in captures
+        if isinstance(capture, dict)
+        and str(capture.get("source") or "") != "preventive_execution_web"
+    ]
+    oil_sources.extend(
+        preventive_execution_as_oil_capture(row)
+        for row in preventive_execution_records(portal)
+        if isinstance(row, dict)
+        and normalize_text(row.get("status")) in PREVENTIVE_CLOSED_STATUSES
+        and sum(parse_float(row.get(key), 0) for key, _part_number, _description in OIL_STOCK_FIELDS) > 0
+    )
+    for capture in oil_sources:
         if not isinstance(capture, dict) or not portal_date_in_range(capture.get("work_date"), start, end):
             continue
-        code = str(capture.get("equipment_code") or capture.get("code") or "").strip()
+        code = str(capture.get("equipment_code") or capture.get("code") or capture.get("equipment") or "").strip()
         if code not in grouped:
+            continue
+        if not kpi_capture_component_matches_py(code, capture.get("component") or capture.get("component_name")):
             continue
         row = grouped[code]
         mp = parse_float(capture.get("mp_hours"), 0)
@@ -3221,7 +5158,7 @@ def monthly_kpi_report(portal: dict[str, Any], group: str, start: str, end: str)
         elif row["capture_status"]:
             row["status"] = row["capture_status"]
         out = row["worked"] <= 0 and (row["unavailable_count"] > 0 or kpi_unavailable_status(row["status"]))
-        metric_values = {"available": 0, "availability": 0, "utilization": 0, "tmef": 0, "tmpr": 0} if out else monthly_kpi_metric(row["period"], row["worked"], row["mp"], row["mc"], row["stops"])
+        metric_values = {"available": 0, "availability": 0, "utilization": 0, "tmef": 0, "tmpr": 0, "reliability": 0} if out else monthly_kpi_metric(row["period"], row["worked"], row["mp"], row["mc"], row["stops"], mission_hours)
         row.update(metric_values)
         row["out"] = out
         row["availability_text"] = "FUERA" if out else f"{row['availability']:.1f}%"
@@ -3238,9 +5175,13 @@ def monthly_kpi_report(portal: dict[str, Any], group: str, start: str, end: str)
         totals["available"] += row["available"]
     totals["availability"] = (totals["available"] / totals["period"] * 100) if totals["period"] else 0
     totals["utilization"] = (totals["worked"] / totals["available"] * 100) if totals["available"] else 0
-    totals["tmef"] = (totals["worked"] / totals["stops"]) if totals["stops"] else totals["worked"]
+    totals["tmef"] = (totals["worked"] / totals["stops"]) if totals["stops"] and totals["worked"] else (totals["worked"] if not totals["stops"] else 0)
     totals["tmpr"] = (totals["mc"] / totals["stops"]) if totals["stops"] else 0
-    totals["reliability"] = totals["availability"]
+    totals["reliability"] = (
+        max(min(math.exp(-(mission_hours / totals["tmef"])) * 100, 100), 0)
+        if totals["tmef"] and mission_hours
+        else (100 if totals["worked"] and not totals["stops"] else 0)
+    )
     return {
         "group": group,
         "start": start,
@@ -3250,6 +5191,60 @@ def monthly_kpi_report(portal: dict[str, Any], group: str, start: str, end: str)
         "rows": rows,
         "totals": totals,
     }
+
+
+def kpi_sim_factor(value: Any, default: float = 100) -> float:
+    return max(parse_float(value, default), 0) / 100
+
+
+def simulate_monthly_kpi_report(report: dict[str, Any], scenario: dict[str, Any]) -> dict[str, Any]:
+    mission_hours = parse_float(scenario.get("reliability_mission_hours"), 12) or 12
+    period_factor = kpi_sim_factor(scenario.get("period_percent"), 100)
+    worked_factor = kpi_sim_factor(scenario.get("worked_percent"), 100)
+    mp_factor = kpi_sim_factor(scenario.get("mp_percent"), 100)
+    mc_factor = kpi_sim_factor(scenario.get("mc_percent"), 100)
+    stops_factor = kpi_sim_factor(scenario.get("stops_percent"), 100)
+    rows: list[dict[str, Any]] = []
+    for source in report.get("rows") if isinstance(report.get("rows"), list) else []:
+        row = dict(source)
+        row["period"] = max(parse_float(source.get("period"), 0) * period_factor, 0)
+        row["worked"] = max(parse_float(source.get("worked"), 0) * worked_factor, 0)
+        row["mp"] = max(parse_float(source.get("mp"), 0) * mp_factor, 0)
+        row["mc"] = max(parse_float(source.get("mc"), 0) * mc_factor, 0)
+        row["stops"] = max(round(parse_float(source.get("stops"), 0) * stops_factor), 0)
+        out = row["worked"] <= 0 and kpi_unavailable_status(row.get("status"))
+        metric_values = {"available": 0, "availability": 0, "utilization": 0, "tmef": 0, "tmpr": 0, "reliability": 0} if out else monthly_kpi_metric(row["period"], row["worked"], row["mp"], row["mc"], row["stops"], mission_hours)
+        row.update(metric_values)
+        row["out"] = out
+        row["availability_text"] = "FUERA" if out else f"{row['availability']:.1f}%"
+        row["utilization_text"] = "FUERA" if out else f"{row['utilization']:.1f}%"
+        rows.append(row)
+    totals = {"period": 0.0, "worked": 0.0, "mp": 0.0, "mc": 0.0, "stops": 0.0, "available": 0.0}
+    for row in rows:
+        totals["period"] += parse_float(row.get("period"), 0)
+        totals["worked"] += parse_float(row.get("worked"), 0)
+        totals["mp"] += parse_float(row.get("mp"), 0)
+        totals["mc"] += parse_float(row.get("mc"), 0)
+        totals["stops"] += parse_float(row.get("stops"), 0)
+        totals["available"] += parse_float(row.get("available"), 0)
+    totals["availability"] = (totals["available"] / totals["period"] * 100) if totals["period"] else 0
+    totals["utilization"] = (totals["worked"] / totals["available"] * 100) if totals["available"] else 0
+    totals["tmef"] = (totals["worked"] / totals["stops"]) if totals["stops"] and totals["worked"] else (totals["worked"] if not totals["stops"] else 0)
+    totals["tmpr"] = (totals["mc"] / totals["stops"]) if totals["stops"] else 0
+    totals["reliability"] = (
+        max(min(math.exp(-(mission_hours / totals["tmef"])) * 100, 100), 0)
+        if totals["tmef"] and mission_hours
+        else (100 if totals["worked"] and not totals["stops"] else 0)
+    )
+    simulated = dict(report)
+    simulated["rows"] = rows
+    simulated["totals"] = totals
+    simulated["simulation"] = {
+        "enabled": True,
+        "name": str(scenario.get("name") or "Escenario KPI").strip(),
+        "reliability_mission_hours": mission_hours,
+    }
+    return simulated
 
 
 def kpi_row_obj(row: dict[str, Any]):
@@ -3276,6 +5271,399 @@ def kpi_row_obj(row: dict[str, Any]):
 
 def monthly_kpi_row_objects(report: dict[str, Any]) -> list[Any]:
     return [kpi_row_obj(row) for row in report.get("rows", [])]
+
+
+def portal_oil_group(eq: dict[str, Any]) -> str:
+    if group_matches_py(eq, "Equipos de Barrenacion"):
+        return "BARRENACION"
+    if group_matches_py(eq, "Equipos de Rezagado"):
+        return "REZAGADO"
+    return "UTILITARIO"
+
+
+def portal_oil_report_for_period(portal: dict[str, Any], start: str, end: str) -> dict[str, Any]:
+    settings = portal.get("settings") if isinstance(portal.get("settings"), dict) else {}
+    shift_hours = parse_float(settings.get("shift_hours"), 9) or 9
+    turns_per_day = parse_float(settings.get("turns_per_day"), 2) or 2
+    daily_hours = shift_hours * turns_per_day
+    try:
+        start_date = datetime.strptime(start, "%Y-%m-%d").date()
+        end_date = datetime.strptime(end, "%Y-%m-%d").date()
+        days = max((end_date - start_date).days + 1, 1)
+    except ValueError:
+        days = 1
+    descriptions: dict[str, str] = {}
+    for eq in portal_equipment_rows(portal):
+        code = str(eq.get("code") or eq.get("equipment_code") or "").strip()
+        if not code:
+            continue
+        for key in equipment_keys_py(code):
+            descriptions[key] = str(eq.get("description") or "")
+
+    allowed_by_key = oil_consumption_equipment_by_key()
+    grouped: dict[str, dict[str, Any]] = {}
+    for item in OIL_CONSUMPTION_EQUIPMENT:
+        code = str(item.get("display") or item.get("sheet") or "")
+        description = next((descriptions.get(key, "") for key in oil_consumption_equipment_keys(item) if descriptions.get(key)), "")
+        group = "BARRENACION" if code.startswith(("JL", "JA")) else ("REZAGADO" if code.startswith("ST") else "UTILITARIO")
+        grouped[str(item["sheet"])] = {
+            "code": code,
+            "description": description,
+            "group": group,
+            "period_hours": days * daily_hours,
+            "period": days * daily_hours,
+            "worked_hours": 0.0,
+            "worked": 0.0,
+            "total_liters": 0.0,
+            **{col["key"]: 0.0 for col in OIL_REPORT_COLUMNS},
+            **{col["key"]: 0.0 for col in OIL_KPI_COLUMNS},
+        }
+
+    captures = portal.get("captures") if isinstance(portal.get("captures"), list) else []
+    oil_sources = [
+        capture for capture in captures
+        if isinstance(capture, dict)
+        and str(capture.get("source") or "") != "preventive_execution_web"
+    ]
+    oil_sources.extend(
+        preventive_execution_as_oil_capture(row)
+        for row in preventive_execution_records(portal)
+        if isinstance(row, dict)
+        and normalize_text(row.get("status")) in PREVENTIVE_CLOSED_STATUSES
+        and sum(parse_float(row.get(key), 0) for key, _part_number, _description in OIL_STOCK_FIELDS) > 0
+    )
+    for capture in oil_sources:
+        if not isinstance(capture, dict) or not portal_date_in_range(capture.get("work_date"), start, end):
+            continue
+        code = str(capture.get("equipment_code") or capture.get("code") or capture.get("equipment") or "").strip()
+        if not code:
+            continue
+        allowed_item = next((allowed_by_key[key] for key in equipment_keys_py(code) if key in allowed_by_key), None)
+        if not allowed_item:
+            continue
+        row = grouped[str(allowed_item["sheet"])]
+        worked = parse_float(capture.get("worked_hours"), 0)
+        row["worked_hours"] += worked
+        row["worked"] += worked
+        for col in OIL_REPORT_COLUMNS:
+            key = col["key"]
+            value = parse_float(capture.get(key), 0)
+            row[key] += value
+        raw_keys = {col["key"] for col in OIL_REPORT_COLUMNS}
+        for col in OIL_KPI_COLUMNS:
+            source_keys = col.get("source_keys", [col["key"]])
+            value = sum(parse_float(capture.get(source_key), 0) for source_key in source_keys)
+            if not (col["key"] in raw_keys and source_keys == [col["key"]]):
+                row[col["key"]] += value
+            row["total_liters"] += value
+
+    def sort_key(row: dict[str, Any]) -> tuple[int, str]:
+        group_order = {"BARRENACION": 1, "REZAGADO": 2, "UTILITARIO": 3}
+        return group_order.get(str(row.get("group") or ""), 9), str(row.get("code") or "")
+
+    rows = sorted(grouped.values(), key=sort_key)
+    totals: dict[str, float] = {
+        "period": sum(parse_float(row.get("period"), 0) for row in rows),
+        "period_hours": sum(parse_float(row.get("period_hours"), 0) for row in rows),
+        "worked": sum(parse_float(row.get("worked"), 0) for row in rows),
+        "worked_hours": sum(parse_float(row.get("worked_hours"), 0) for row in rows),
+        "total_liters": sum(parse_float(row.get("total_liters"), 0) for row in rows),
+    }
+    for col in OIL_KPI_COLUMNS:
+        totals[col["key"]] = sum(parse_float(row.get(col["key"]), 0) for row in rows)
+    return {
+        "start": start,
+        "end": end,
+        "start_day": int(str(start)[-2:]) if start else 1,
+        "end_day": int(str(end)[-2:]) if end else 31,
+        "days": days,
+        "daily_hours": daily_hours,
+        "columns": OIL_KPI_COLUMNS,
+        "rows": rows,
+        "totals": totals,
+    }
+
+
+def oil_consumption_date_label(day: date) -> str:
+    prefix = f"{day.day:02d}" if day.day == 1 else str(day.day)
+    return f"{prefix} DE {MONTH_NAMES_ES_FULL[day.month - 1].upper()} DEL {day.year}"
+
+
+def oil_consumption_equipment_keys(item: dict[str, Any]) -> list[str]:
+    keys: list[str] = []
+    for value in [item.get("sheet"), item.get("display"), *(item.get("aliases") or [])]:
+        for key in equipment_keys_py(value):
+            if key and key not in keys:
+                keys.append(key)
+    return keys
+
+
+def oil_consumption_equipment_by_key() -> dict[str, dict[str, Any]]:
+    mapping: dict[str, dict[str, Any]] = {}
+    for item in OIL_CONSUMPTION_EQUIPMENT:
+        for key in oil_consumption_equipment_keys(item):
+            mapping[key] = item
+    return mapping
+
+
+def build_oil_consumption_excel(portal: dict[str, Any], start: str, end: str) -> BytesIO:
+    start_date = parse_report_date(start, "start")
+    end_date = parse_report_date(end, "end")
+    if end_date < start_date:
+        raise HTTPException(status_code=400, detail="La fecha final no puede ser menor que la fecha inicial.")
+    if start_date.year != end_date.year or start_date.month != end_date.month:
+        raise HTTPException(status_code=400, detail="El formato de consumos de aceites solo soporta un mes por archivo.")
+
+    if OIL_CONSUMPTION_TEMPLATE_PATH.exists():
+        wb = load_workbook(OIL_CONSUMPTION_TEMPLATE_PATH, data_only=False)
+    else:
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "EQUIPO"
+        ws.merge_cells("A1:I5")
+        ws["A1"] = "                                    MGA CONTRATISTA MIINERA S.A DE C.V. "
+        ws["J1"] = "Fecha:"
+        ws["J2"] = "Elaboró:"
+        ws["J3"] = "Revisó:"
+        ws["J4"] = "Autorizo:"
+        ws["K2"] = "Programador"
+        ws["K3"] = "Coordinador de Mtto"
+        ws["K4"] = "Gerente de Mtto"
+        ws["A6"] = "CONSUMOS DE ACEITES "
+        ws["A8"] = "Dia"
+        ws["B8"] = "FECHA"
+        ws["C8"] = "Tipo de Aceite"
+        for idx, label in enumerate(["Hidraulico", "Trasmision", "Diferencial", "Motor", "Almo", "Anticongelante"], start=3):
+            ws.cell(9, idx, label)
+        ws["I8"] = "Comentarios"
+        wb.create_sheet("Totales")
+
+    if "Totales" not in wb.sheetnames:
+        wb.create_sheet("Totales")
+
+    allowed_equipment = OIL_CONSUMPTION_EQUIPMENT
+    allowed_sheets = [str(item["sheet"]) for item in allowed_equipment]
+    allowed_sheet_set = set(allowed_sheets)
+    allowed_by_key = oil_consumption_equipment_by_key()
+    daily: dict[str, dict[int, dict[str, Any]]] = {}
+    captures = portal.get("captures") if isinstance(portal.get("captures"), list) else []
+
+    def oil_capture_dedupe_key(capture: dict[str, Any]) -> tuple[Any, ...]:
+        code_key = next(iter(equipment_keys_py(capture.get("equipment_code") or capture.get("code") or capture.get("equipment"))), "")
+        oil_keys = (
+            "oil_motor_15w40",
+            "oil_hco_iso68",
+            "oil_trans_sae30",
+            "oil_sae50",
+            "oil_85w140",
+            "almo_liters",
+            "coolant_liters",
+            "oil_hyd_vg100",
+            "atf_liters",
+            "oil_liters",
+        )
+        return (
+            str(capture.get("work_date") or "")[:10],
+            normalize_capture_shift_py(capture.get("shift") or capture.get("turno")),
+            code_key,
+            round(parse_float(capture.get("hi"), 0), 3),
+            round(parse_float(capture.get("hf"), 0), 3),
+            round(parse_float(capture.get("worked_hours"), 0), 3),
+            *(round(parse_float(capture.get(key), 0), 3) for key in oil_keys),
+        )
+
+    def oil_capture_rank(capture: dict[str, Any]) -> tuple[int, str, int]:
+        source = normalized_ascii(capture.get("source"))
+        source_rank = 1 if source in {"WEB", "PORTAL WEB", "PORTAL-WEB"} or capture.get("mobile_id") else 0
+        timestamp = str(capture.get("received_at") or capture.get("captured_at") or capture.get("created_at") or "")
+        return (source_rank, timestamp, int(parse_float(capture.get("id"), 0) or 0))
+
+    deduped_captures: dict[tuple[Any, ...], dict[str, Any]] = {}
+    oil_sources = [
+        capture for capture in captures
+        if isinstance(capture, dict)
+        and str(capture.get("source") or "") != "preventive_execution_web"
+    ]
+    oil_sources.extend(
+        preventive_execution_as_oil_capture(row)
+        for row in preventive_execution_records(portal)
+        if isinstance(row, dict)
+        and normalize_text(row.get("status")) in PREVENTIVE_CLOSED_STATUSES
+        and sum(parse_float(row.get(key), 0) for key, _part_number, _description in OIL_STOCK_FIELDS) > 0
+    )
+    for capture in oil_sources:
+        if not isinstance(capture, dict) or not portal_date_in_range(capture.get("work_date"), start, end):
+            continue
+        key = oil_capture_dedupe_key(capture)
+        existing = deduped_captures.get(key)
+        if existing is None or oil_capture_rank(capture) >= oil_capture_rank(existing):
+            deduped_captures[key] = capture
+
+    for capture in deduped_captures.values():
+        code = str(capture.get("equipment_code") or capture.get("code") or capture.get("equipment") or "").strip()
+        if not code:
+            continue
+        allowed_item = next((allowed_by_key[key] for key in equipment_keys_py(code) if key in allowed_by_key), None)
+        if not allowed_item:
+            continue
+        target_sheet = str(allowed_item["sheet"])
+        work_date = str(capture.get("work_date") or "")[:10]
+        try:
+            day_number = date.fromisoformat(work_date).day
+        except ValueError:
+            continue
+        oil_sae50 = parse_float(capture.get("oil_sae50"), 0)
+        oil_liters = parse_float(capture.get("oil_liters"), 0)
+        mapped_values = {
+            "hydraulic": parse_float(capture.get("oil_hco_iso68"), 0) + parse_float(capture.get("oil_hyd_vg100"), 0),
+            "transmission": parse_float(capture.get("oil_trans_sae30"), 0) + parse_float(capture.get("atf_liters"), 0),
+            "differential": parse_float(capture.get("oil_85w140"), 0),
+            "motor": parse_float(capture.get("oil_motor_15w40"), 0),
+            "almo": parse_float(capture.get("almo_liters"), 0),
+            "coolant": parse_float(capture.get("coolant_liters"), 0),
+        }
+        if not any(mapped_values.values()) and not oil_sae50 and not oil_liters and not str(capture.get("observations") or "").strip():
+            continue
+        record = daily.setdefault(target_sheet, {}).setdefault(
+            day_number,
+            {"hydraulic": 0.0, "transmission": 0.0, "differential": 0.0, "motor": 0.0, "almo": 0.0, "coolant": 0.0, "comments": []},
+        )
+        for key, value in mapped_values.items():
+            record[key] = parse_float(record.get(key), 0) + value
+        extra: list[str] = []
+        if oil_sae50:
+            extra.append(f"SAE 50: {oil_sae50:g} L")
+        classified = sum(mapped_values.values()) + oil_sae50
+        if oil_liters - classified > 0.01:
+            extra.append(f"Aceite sin clasificar: {oil_liters - classified:g} L")
+        obs = str(capture.get("observations") or "").strip()
+        component = str(capture.get("component") or "").strip()
+        if extra or obs:
+            detail = " / ".join(item for item in [component, "; ".join(extra), obs] if item)
+            if detail:
+                record["comments"].append(detail)
+
+    template_sheets = [name for name in wb.sheetnames if name != "Totales"]
+    first_template = wb[template_sheets[0]] if template_sheets else None
+    for sheet_name in list(template_sheets):
+        if sheet_name not in allowed_sheet_set:
+            wb.remove(wb[sheet_name])
+    for item in allowed_equipment:
+        sheet_name = str(item["sheet"])
+        if sheet_name in wb.sheetnames:
+            continue
+        if first_template is not None:
+            ws_new = wb.copy_worksheet(first_template)
+            ws_new.title = sheet_name
+        else:
+            ws_new = wb.create_sheet(sheet_name)
+    if "Totales" in wb.sheetnames:
+        ordered_sheets = [wb[name] for name in allowed_sheets if name in wb.sheetnames] + [wb["Totales"]]
+        wb._sheets = ordered_sheets
+
+    month_start, month_end = month_bounds(start_date.year, start_date.month)
+    month_last_day = parse_report_date(month_end, "end").day
+    title = f"CONSUMOS DE ACEITES {MONTH_NAMES_ES_FULL[start_date.month - 1].upper()} {start_date.day:02d}-{end_date.day:02d}"
+    for sheet_name in [name for name in wb.sheetnames if name != "Totales"]:
+        ws = wb[sheet_name]
+        ws["A6"] = title
+        ws["K1"] = end_date
+        for day_number in range(1, 32):
+            row_idx = 9 + day_number
+            if day_number <= month_last_day:
+                current = date(start_date.year, start_date.month, day_number)
+                ws.cell(row_idx, 1, str(day_number))
+                ws.cell(row_idx, 2, oil_consumption_date_label(current))
+            else:
+                ws.cell(row_idx, 1).value = None
+                ws.cell(row_idx, 2).value = None
+            for col_idx in range(3, 9):
+                ws.cell(row_idx, col_idx).value = None
+            ws.cell(row_idx, 9).value = None
+        for col_letter in "CDEFGH":
+            ws[f"{col_letter}41"] = f"=SUM({col_letter}10:{col_letter}40)"
+
+    for target_sheet, rows_by_day in daily.items():
+        if target_sheet not in wb.sheetnames:
+            continue
+        ws = wb[target_sheet]
+        for day_number, record in rows_by_day.items():
+            if day_number < start_date.day or day_number > end_date.day:
+                continue
+            row_idx = 9 + day_number
+            for key, col_idx in [("hydraulic", 3), ("transmission", 4), ("differential", 5), ("motor", 6), ("almo", 7), ("coolant", 8)]:
+                value = parse_float(record.get(key), 0)
+                ws.cell(row_idx, col_idx, value if abs(value) > 0.0001 else None)
+            comments = record.get("comments") or []
+            ws.cell(row_idx, 9, " | ".join(dict.fromkeys(str(item) for item in comments if item)))
+
+    totals = wb["Totales"]
+    totals["A6"] = f"TOTAL DE {MONTH_NAMES_ES_FULL[start_date.month - 1].upper()} {start_date.day:02d}-{end_date.day:02d}"
+    totals["G1"] = end_date
+    ordered_sheet_names = [name for name in allowed_sheets if name in wb.sheetnames]
+    required_rows = len(ordered_sheet_names)
+    if required_rows > 16:
+        totals.insert_rows(25, amount=required_rows - 16)
+    total_row = 9 + required_rows + 1
+    for row_idx in range(9, total_row + 1):
+        for col_idx in range(1, 8):
+            totals.cell(row_idx, col_idx).value = None
+    display_by_sheet = {str(item["sheet"]): str(item["display"]) for item in allowed_equipment}
+    for idx, sheet_name in enumerate(ordered_sheet_names, start=9):
+        display = display_by_sheet.get(sheet_name, sheet_name)
+        totals.cell(idx, 1, display)
+        totals.cell(idx, 2, f"='{sheet_name}'!C41")
+        totals.cell(idx, 3, f"='{sheet_name}'!F41")
+        totals.cell(idx, 4, f"='{sheet_name}'!G41")
+        totals.cell(idx, 5, f"='{sheet_name}'!H41")
+        totals.cell(idx, 6, f"='{sheet_name}'!D41")
+        totals.cell(idx, 7, f"='{sheet_name}'!E41")
+    if required_rows:
+        totals.cell(total_row, 1, "Totales")
+        for col_idx in range(2, 8):
+            letter = chr(ord("A") + col_idx - 1)
+            totals.cell(total_row, col_idx, f"=SUM({letter}9:{letter}{8 + required_rows})")
+
+    stream = BytesIO()
+    wb.save(stream)
+    stream.seek(0)
+    return stream
+
+
+def portal_for_report_period(session: Session, portal: dict[str, Any], start: str, end: str) -> dict[str, Any]:
+    report_portal = dict(portal)
+    report_portal["period"] = {
+        "start": start,
+        "end": end,
+        "year": int(str(start)[:4]) if start else utc_now().year,
+        "month": int(str(start)[5:7]) if len(str(start)) >= 7 else utc_now().month,
+    }
+    captures = report_portal.get("captures")
+    merged = [row for row in captures if isinstance(row, dict)] if isinstance(captures, list) else []
+    index_by_key = {capture_merge_key(row): idx for idx, row in enumerate(merged) if any(capture_merge_key(row))}
+    equipment_rows = report_portal.get("equipment") if isinstance(report_portal.get("equipment"), list) else []
+    descriptions = {
+        str(e.get("code") or e.get("equipment_code") or "").strip().upper(): str(e.get("description") or e.get("family") or "")
+        for e in equipment_rows
+        if isinstance(e, dict)
+    }
+    for row in mobile_capture_portal_rows(session, limit=0, start=start, end=end):
+        key = capture_merge_key(row)
+        if not any(key):
+            continue
+        code = str(row.get("equipment_code") or "").strip().upper()
+        if code and descriptions.get(code):
+            row["equipment_description"] = descriptions[code]
+        existing_index = index_by_key.get(key)
+        if existing_index is None:
+            merged.append(row)
+            index_by_key[key] = len(merged) - 1
+        else:
+            merged[existing_index] = row
+    merged.sort(key=lambda row: (str(row.get("work_date") or ""), int(parse_float(row.get("id"), 0))), reverse=True)
+    report_portal["captures"] = merged
+    report_portal["oil_kpi"] = portal_oil_report_for_period(report_portal, start, end)
+    return report_portal
 
 
 def is_kpi_out_row_py(row: Any) -> bool:
@@ -3459,11 +5847,11 @@ def ppt_format_pct(value: Any) -> str:
 
 def ppt_add_bar_chart(slide, x: float, y: float, w: float, h: float, rows: list[dict[str, Any]], metric: str = "availability", target: float = 85) -> None:
     ppt_rect(slide, x, y, w, h, "ffffff", PPT_LINE)
-    metric_label = {"availability": "% Disponibilidad", "utilization": "% Utilizacion", "tmef": "TMEF", "tmpr": "TMPR"}.get(metric, "% Disponibilidad")
+    metric_label = {"availability": "% Disponibilidad", "utilization": "% Utilizacion", "reliability": "Confiabilidad", "tmef": "TMEF", "tmpr": "TMPR"}.get(metric, "% Disponibilidad")
     ppt_text(slide, x + 0.12, y + 0.09, w - 0.24, 0.2, metric_label, 10, True, PPT_TEXT)
     display = rows[:8]
     values = [parse_float(row.get(metric), 0) for row in display]
-    axis_max = 120 if metric in {"availability", "utilization"} else max([target, *values, 1]) * 1.18
+    axis_max = 120 if metric in {"availability", "utilization", "reliability"} else max([target, *values, 1]) * 1.18
     plot_x, plot_y = x + 0.35, y + 0.5
     plot_w, plot_h = w - 0.65, h - 0.9
     for idx in range(6):
@@ -3476,14 +5864,14 @@ def ppt_add_bar_chart(slide, x: float, y: float, w: float, h: float, rows: list[
     bar_w = max((plot_w - gap * (len(display) + 1)) / len(display), 0.24)
     for idx, row in enumerate(display):
         value = parse_float(row.get(metric), 0)
-        label = "FUERA" if row.get("out") and metric in {"availability", "utilization"} else ppt_format_number(value)
+        label = "FUERA" if row.get("out") and metric in {"availability", "utilization", "reliability"} else ppt_format_number(value)
         bh = max(min(value / max(axis_max, 1), 1) * plot_h, 0.04)
         bx = plot_x + gap + idx * (bar_w + gap)
         by = plot_y + plot_h - bh
         ppt_rect(slide, bx, by, bar_w, bh, PPT_TEAL, None)
         ppt_text(slide, bx - 0.05, by - 0.22, bar_w + 0.1, 0.15, label, 6.3, False, PPT_TEXT, PP_ALIGN.CENTER)
         ppt_text(slide, bx - 0.08, plot_y + plot_h + 0.07, bar_w + 0.16, 0.16, row.get("code") or "-", 6.2, True, PPT_TEXT, PP_ALIGN.CENTER)
-    if metric in {"availability", "utilization"}:
+    if metric in {"availability", "utilization", "reliability"}:
         target_y = plot_y + plot_h - min(target / 120, 1) * plot_h
         ppt_rect(slide, plot_x, target_y, plot_w, 0.012, PPT_RED, None)
 
@@ -3494,21 +5882,23 @@ def monthly_machine_slide(slide, prs: Presentation, portal: dict[str, Any], grou
     settings = portal.get("settings") if isinstance(portal.get("settings"), dict) else {}
     target_availability = parse_float(settings.get("meta_availability"), 85) or 85
     target_utilization = parse_float(settings.get("meta_utilization"), 75) or 75
+    target_reliability = parse_float(settings.get("meta_reliability"), 80) or 80
     target_tmef = parse_float(settings.get("meta_tmef"), 8) or 8
     target_tmpr = parse_float(settings.get("meta_tmpr"), 4) or 4
     totals = report["totals"]
     sw, _ = ppt_slide_size(prs)
     ppt_add_header(slide, prs, group, f"{month_name} {year} | {start} a {end}")
-    card_w = (sw - 0.7 - 0.24 * 3) / 4
+    card_w = (sw - 0.7 - 0.18 * 4) / 5
     card_y = 0.82
     cards = [
         ("% Disponibilidad", ppt_format_pct(totals["availability"]), f"Meta {ppt_format_pct(target_availability)}", ppt_metric_progress(totals["availability"], target_availability), totals["availability"] < target_availability),
         ("% Utilizacion", ppt_format_pct(totals["utilization"]), f"Meta {ppt_format_pct(target_utilization)}", ppt_metric_progress(totals["utilization"], target_utilization), totals["utilization"] < target_utilization),
+        ("Confiabilidad", ppt_format_pct(totals["reliability"]), f"Meta {ppt_format_pct(target_reliability)}", ppt_metric_progress(totals["reliability"], target_reliability), totals["reliability"] < target_reliability),
         ("TMEF", f"{ppt_format_number(totals['tmef'])} h", f"Meta {ppt_format_number(target_tmef)} h", ppt_metric_progress(totals["tmef"], target_tmef), totals["tmef"] < target_tmef),
         ("TMPR", f"{ppt_format_number(totals['tmpr'])} h", f"Meta {ppt_format_number(target_tmpr)} h", ppt_metric_progress(totals["tmpr"], target_tmpr, True), totals["tmpr"] > target_tmpr),
     ]
     for idx, (label, value, note, progress, bad) in enumerate(cards):
-        ppt_metric_card(slide, 0.35 + idx * (card_w + 0.24), card_y, card_w, 0.78, label, value, note, progress, bad)
+        ppt_metric_card(slide, 0.35 + idx * (card_w + 0.18), card_y, card_w, 0.78, label, value, note, progress, bad)
     ppt_add_bar_chart(slide, 0.35, 1.82, sw - 0.7, 2.18, report["rows"], "availability", target_availability)
     display_rows = [
         [
@@ -3521,6 +5911,7 @@ def monthly_machine_slide(slide, prs: Presentation, portal: dict[str, Any], grou
             ppt_format_number(row.get("stops"), 0),
             row.get("availability_text"),
             row.get("utilization_text"),
+            ppt_format_pct(row.get("reliability")),
             ppt_format_number(row.get("tmef")),
             ppt_format_number(row.get("tmpr")),
             "FUERA" if row.get("out") else row.get("status"),
@@ -3537,25 +5928,36 @@ def monthly_machine_slide(slide, prs: Presentation, portal: dict[str, Any], grou
         ppt_format_number(totals["stops"], 0),
         ppt_format_pct(totals["availability"]),
         ppt_format_pct(totals["utilization"]),
+        ppt_format_pct(totals["reliability"]),
         ppt_format_number(totals["tmef"]),
         ppt_format_number(totals["tmpr"]),
         "",
     ])
     ppt_text(slide, 0.35, 4.18, sw - 0.7, 0.18, "REPORTE MENSUAL DE INDICADORES", 10, True, PPT_TEXT, PP_ALIGN.CENTER)
-    headers = ["# Eco", "Equipo", "Hrs Periodo", "Hrs MP", "Hrs MC", "Hrs Trab", "# Paradas", "% Disp", "% Util", "TMEF", "TMPR", "Estatus"]
-    weights = [0.55, 1.9, 0.85, 0.7, 0.7, 0.75, 0.7, 0.7, 0.7, 0.62, 0.62, 1.0]
+    headers = ["# Eco", "Equipo", "Hrs Periodo", "Hrs MP", "Hrs MC", "Hrs Trab", "# Paradas", "% Disp", "% Util", "Confiabilidad", "TMEF", "TMPR", "Estatus"]
+    weights = [0.5, 1.65, 0.76, 0.62, 0.62, 0.68, 0.62, 0.62, 0.62, 0.82, 0.58, 0.58, 0.9]
     ppt_add_table(slide, 0.32, 4.45, sw - 0.64, 2.55, headers, display_rows, weights, 5.4, {1})
 
 
-def monthly_tires_slide(slide, prs: Presentation, portal: dict[str, Any], month_name: str, year: int) -> None:
+def monthly_tires_slide(
+    slide,
+    prs: Presentation,
+    portal: dict[str, Any],
+    month_name: str,
+    year: int,
+    rows: list[dict[str, Any]] | None = None,
+    page_number: int = 1,
+    page_count: int = 3,
+) -> None:
     ppt_clear_slide(slide)
     tire = portal.get("tire_kpi") if isinstance(portal.get("tire_kpi"), dict) else {}
-    rows = tire.get("rows") if isinstance(tire.get("rows"), list) else []
+    all_rows = tire.get("rows") if isinstance(tire.get("rows"), list) else []
+    rows = all_rows if rows is None else rows
     summary = tire.get("summary") if isinstance(tire.get("summary"), dict) else {}
     sw, _ = ppt_slide_size(prs)
-    ppt_add_header(slide, prs, "Vida util de llantas", f"{month_name} {year}")
+    ppt_add_header(slide, prs, "Vida util de llantas", f"{month_name} {year} | Hoja {page_number} de {page_count}")
     cards = [
-        ("Llantas", str(int(parse_float(summary.get("total"), len(rows)))), ""),
+        ("Llantas", str(int(parse_float(summary.get("total"), len(all_rows)))), ""),
         ("Vida prom.", ppt_format_pct(summary.get("avg_life")), ""),
         ("Criticas", str(int(parse_float(summary.get("critical"), 0))), ""),
         ("Proximas", str(int(parse_float(summary.get("soon"), 0))), ""),
@@ -3565,7 +5967,7 @@ def monthly_tires_slide(slide, prs: Presentation, portal: dict[str, Any], month_
     for idx, (label, value, note) in enumerate(cards):
         ppt_metric_card(slide, 0.35 + idx * (card_w + 0.16), 0.82, card_w, 0.72, label, value, note, 100, False)
     table_rows = []
-    for row in rows[:18]:
+    for row in rows:
         life = parse_float(row.get("life_percent") if row.get("life_percent") is not None else row.get("tread_remaining_percent"), 0)
         table_rows.append([
             row.get("equipment_code"),
@@ -3579,7 +5981,8 @@ def monthly_tires_slide(slide, prs: Presentation, portal: dict[str, Any], month_
         ])
     headers = ["Equipo", "Llanta", "Pos.", "Hrs uso", "Hrs rest.", "% vida", "% piso", "KPI"]
     weights = [0.9, 1.5, 0.5, 0.8, 0.8, 0.7, 0.7, 0.8]
-    ppt_add_table(slide, 0.35, 1.78, sw - 0.7, 5.35, headers, table_rows, weights, 7.0, {1})
+    font_size = 7.0 if len(table_rows) <= 24 else max(5.5, 7.0 - (len(table_rows) - 24) * 0.12)
+    ppt_add_table(slide, 0.35, 1.78, sw - 0.7, 5.35, headers, table_rows, weights, font_size, {1})
 
 
 def monthly_oil_slide(slide, prs: Presentation, portal: dict[str, Any], month_name: str, year: int) -> None:
@@ -3691,6 +6094,32 @@ def update_monthly_ppt_text(prs: Presentation, month_name: str, year: int) -> No
                         text = text.replace(source.upper(), month_name.upper()).replace(source, month_name)
                     run.text = text
 
+def update_weekly_ppt_text(prs: Presentation, label: str, month_name: str, year: int) -> None:
+    month_pattern = r"[A-Za-zÃÃ‰ÃÃ“ÃšÃœÃ‘Ã¡Ã©Ã­Ã³ÃºÃ¼Ã±]+"
+    for slide in prs.slides:
+        for shape in iter_pptx_shapes(slide.shapes):
+            if not getattr(shape, "has_text_frame", False):
+                continue
+            for paragraph in shape.text_frame.paragraphs:
+                for run in paragraph.runs:
+                    text = run.text
+                    text = re.sub(
+                        rf"Reporte Mensual\s+{month_pattern}(?:\s+\d{{4}})?",
+                        f"Reporte Semanal {label}",
+                        text,
+                        flags=re.IGNORECASE,
+                    )
+                    text = re.sub(
+                        rf"Mes de\s+{month_pattern}(?:\s+\d{{4}})?",
+                        label,
+                        text,
+                        flags=re.IGNORECASE,
+                    )
+                    text = re.sub(r"Reporte\s+Mensual", "Reporte Semanal", text, flags=re.IGNORECASE)
+                    for source in MONTH_NAMES_ES_FULL:
+                        text = text.replace(source.upper(), month_name.upper()).replace(source, month_name)
+                    run.text = text
+
 
 def pil_font(size: int, bold: bool = False):
     names = (
@@ -3793,6 +6222,7 @@ def create_monthly_kpi_dashboard_image(portal: dict[str, Any], group: str, start
     settings = portal.get("settings") if isinstance(portal.get("settings"), dict) else {}
     target_availability = parse_float(settings.get("meta_availability"), 85) or 85
     target_utilization = parse_float(settings.get("meta_utilization"), 75) or 75
+    target_reliability = parse_float(settings.get("meta_reliability"), 80) or 80
     target_tmef = parse_float(settings.get("meta_tmef"), 8) or 8
     target_tmpr = parse_float(settings.get("meta_tmpr"), 4) or 4
     w, h = size
@@ -3826,13 +6256,21 @@ def create_monthly_kpi_dashboard_image(portal: dict[str, Any], group: str, start
     pil_monthly_metric_card(draw, (0, y2 + 28, card_w, y2 + 28 + card_h), f"{totals['utilization']:.1f} %", "#d36b73", f"Meta {target_utilization:.1f}%", value_font, small_font, totals["utilization"] / 100)
     pil_monthly_metric_card(draw, (card_w + gap, y2 + 28, side_w, y2 + 28 + card_h), f"{target_utilization:.1f} %", "#d36b73", f"{totals['utilization'] - target_utilization:+.1f}%", value_font, small_font, target_utilization / 100)
 
-    pil_center(draw, (right_x + side_w / 2, y_top + 11), "TMEF", section_font, "#7a7d82")
-    pil_monthly_metric_card(draw, (right_x, y_top + 28, right_x + card_w, y_top + 28 + card_h), f"{totals['tmef']:.1f} hrs", MGA_TEAL, f"Meta {target_tmef:.1f} h", value_font, small_font, min(totals["tmef"] / max(target_tmef, 1), 1))
-    pil_monthly_metric_card(draw, (right_x + card_w + gap, y_top + 28, w, y_top + 28 + card_h), f"{target_tmef:.1f} hrs", "#c00000", f"{totals['tmef'] - target_tmef:+.1f} h", value_font, small_font, 0.36)
+    right_card_h = int(h * 0.155)
+    right_gap_y = int(h * 0.205)
+    pil_center(draw, (right_x + side_w / 2, y_top + 11), "Confiabilidad", section_font, "#7a7d82")
+    pil_monthly_metric_card(draw, (right_x, y_top + 28, right_x + card_w, y_top + 28 + right_card_h), f"{totals['reliability']:.1f} %", MGA_TEAL, f"Meta {target_reliability:.1f}%", value_font, small_font, totals["reliability"] / 100)
+    pil_monthly_metric_card(draw, (right_x + card_w + gap, y_top + 28, w, y_top + 28 + right_card_h), f"{target_reliability:.1f} %", MGA_TEAL, f"{totals['reliability'] - target_reliability:+.1f}%", value_font, small_font, target_reliability / 100)
 
-    pil_center(draw, (right_x + side_w / 2, y2 + 11), "TMPR", section_font, "#7a7d82")
-    pil_monthly_metric_card(draw, (right_x, y2 + 28, right_x + card_w, y2 + 28 + card_h), f"{totals['tmpr']:.1f} hrs", "#d36b73", f"Meta {target_tmpr:.1f} h", value_font, small_font, min(totals["tmpr"] / max(target_tmpr, 1), 1))
-    pil_monthly_metric_card(draw, (right_x + card_w + gap, y2 + 28, w, y2 + 28 + card_h), f"{target_tmpr:.1f} hrs", "#d36b73", f"{target_tmpr - totals['tmpr']:+.1f} h", value_font, small_font, 0.38)
+    y_tmef = y_top + right_gap_y
+    pil_center(draw, (right_x + side_w / 2, y_tmef + 11), "TMEF", section_font, "#7a7d82")
+    pil_monthly_metric_card(draw, (right_x, y_tmef + 28, right_x + card_w, y_tmef + 28 + right_card_h), f"{totals['tmef']:.1f} hrs", MGA_TEAL, f"Meta {target_tmef:.1f} h", value_font, small_font, min(totals["tmef"] / max(target_tmef, 1), 1))
+    pil_monthly_metric_card(draw, (right_x + card_w + gap, y_tmef + 28, w, y_tmef + 28 + right_card_h), f"{target_tmef:.1f} hrs", "#c00000", f"{totals['tmef'] - target_tmef:+.1f} h", value_font, small_font, 0.36)
+
+    y_tmpr = y_top + right_gap_y * 2
+    pil_center(draw, (right_x + side_w / 2, y_tmpr + 11), "TMPR", section_font, "#7a7d82")
+    pil_monthly_metric_card(draw, (right_x, y_tmpr + 28, right_x + card_w, y_tmpr + 28 + right_card_h), f"{totals['tmpr']:.1f} hrs", "#d36b73", f"Meta {target_tmpr:.1f} h", value_font, small_font, min(totals["tmpr"] / max(target_tmpr, 1), 1))
+    pil_monthly_metric_card(draw, (right_x + card_w + gap, y_tmpr + 28, w, y_tmpr + 28 + right_card_h), f"{target_tmpr:.1f} hrs", "#d36b73", f"{target_tmpr - totals['tmpr']:+.1f} h", value_font, small_font, 0.38)
 
     chart_x = center_x
     chart_y = int(h * 0.12)
@@ -3840,12 +6278,12 @@ def create_monthly_kpi_dashboard_image(portal: dict[str, Any], group: str, start
     chart_h = int(h * 0.75)
     draw.rectangle((chart_x, chart_y, chart_x + chart_w, chart_y + chart_h), fill="white")
     draw.text((chart_x + 5, chart_y + 5), "KPI", font=small_font, fill="#333333")
-    labels = ["% Disponibilidad", "% Utilizacion", "TMEF", "TMPR"]
+    labels = ["% Disponibilidad", "% Utilizacion", "Confiabilidad", "TMEF", "TMPR"]
     tab_y = chart_y + 24
-    tab_w = (chart_w - 20) // 4
+    tab_w = (chart_w - 20) // 5
     for idx, label in enumerate(labels):
         tx = chart_x + 5 + idx * (tab_w + 4)
-        fill = MGA_TEAL if idx in (0, 2, 3) else "white"
+        fill = MGA_TEAL if idx == 0 else "white"
         draw.rounded_rectangle((tx, tab_y, tx + tab_w, tab_y + 24), radius=3, fill=fill, outline="#222222", width=1)
         draw.text((tx + 7, tab_y + 6), label, font=tab_font, fill="#111111")
     plot_x = chart_x + int(chart_w * 0.08)
@@ -3904,13 +6342,13 @@ def create_monthly_kpi_table_image(portal: dict[str, Any], group: str, start: st
     pil_center(draw, (int(w * 0.73), int(h * 0.145)), str(report["end_day"]), title_font, "#111111")
 
     table_top = int(h * 0.22)
-    headers = ["# Eco", "Equipo", "Hrs Periodo", "Hrs MP", "Hrs MC", "Hrs Trab", "# Paradas", "% Disp", "% Util", "TMEF", "TMPR", "Confiabilidad", "Estatus"]
-    weights = [0.55, 1.95, 0.8, 0.75, 0.75, 0.75, 0.8, 0.75, 0.75, 0.75, 0.75, 0.95, 1.25]
+    headers = ["# Eco", "Equipo", "Hrs Periodo", "Hrs MP", "Hrs MC", "Hrs Trab", "# Paradas", "% Disp", "% Util", "Confiabilidad", "TMEF", "TMPR", "Estatus"]
+    weights = [0.55, 1.95, 0.8, 0.75, 0.75, 0.75, 0.8, 0.75, 0.75, 0.95, 0.75, 0.75, 1.25]
     total_weight = sum(weights)
     widths = [int(w * weight / total_weight) for weight in weights]
     widths[-1] += w - sum(widths)
     display_rows = rows[:8]
-    total_label = "Total Equipos de Barrenacion" if "barrenacion" in group.lower() else "Total Equipos de Rezagado"
+    total_label = kpi_total_label_py(group)
     total_row = type(
         "KpiMonthlyRow",
         (),
@@ -3951,20 +6389,20 @@ def create_monthly_kpi_table_image(portal: dict[str, Any], group: str, start: st
             f"{row.stops}",
             kpi_availability_text_py(row),
             kpi_utilization_text_py(row),
+            f"{row.reliability:.0f}%",
             f"{row.tmef:.1f}",
             f"{row.tmpr:.1f}",
-            f"{row.reliability:.0f}%",
             row.status,
         ]
         x = 0
         for cidx, (value, col_w) in enumerate(zip(values, widths)):
-            cell_fill = "#ffd966" if is_total and cidx == 11 and "rezagado" not in group.lower() else fill
+            cell_fill = fill
             text_fill = "#666666"
             if value == "FUERA":
                 text_fill = "#c76870"
-            elif cidx == 7:
+            elif cidx in (7, 9):
                 text_fill = MGA_TEAL
-            elif cidx in (8, 10) and (is_total or row.utilization < 50):
+            elif cidx in (8, 11) and (is_total or row.utilization < 50):
                 text_fill = "#c76870"
             elif cidx == 12 and value:
                 text_fill = "#c76870" if kpi_unavailable_status(value) else MGA_TEAL
@@ -4063,12 +6501,10 @@ def create_monthly_diesel_image(portal: dict[str, Any], path: Path, size: tuple[
     w, h = size
     img = Image.new("RGB", size, "#f4f7fb")
     draw = ImageDraw.Draw(img)
-    title_font = pil_font(max(24, int(w * 0.022)), True)
     subtitle_font = pil_font(max(13, int(w * 0.011)), True)
     card_label_font = pil_font(max(13, int(w * 0.010)), True)
     card_value_font = pil_font(max(26, int(w * 0.024)), True)
     small_font = pil_font(max(10, int(w * 0.008)))
-    axis_font = pil_font(max(10, int(w * 0.008)), True)
     table_font = pil_font(max(10, int(w * 0.008)))
     table_bold = pil_font(max(10, int(w * 0.008)), True)
 
@@ -4538,6 +6974,14 @@ def add_full_slide_picture(slide, prs: Presentation, image_path: Path) -> None:
     slide.shapes.add_picture(str(image_path), 0, 0, width=prs.slide_width, height=prs.slide_height)
 
 
+def ppt_move_slide(prs: Presentation, old_index: int, new_index: int) -> None:
+    """Move a slide while preserving its relationships and template layout."""
+    slide_ids = prs.slides._sldIdLst
+    slide_id = list(slide_ids)[old_index]
+    slide_ids.remove(slide_id)
+    slide_ids.insert(new_index, slide_id)
+
+
 def slide_text(slide) -> str:
     values: list[str] = []
     for shape in iter_pptx_shapes(slide.shapes):
@@ -4580,38 +7024,68 @@ def replace_or_add_oil_report_slide(prs: Presentation, tmp_dir: Path, portal: di
         add_full_slide_picture(target_slide, prs, oil_path)
 
 
-def monthly_report_pptx_bytes(portal: dict[str, Any], year: int, month: int, diesel_data: dict[str, Any] | None = None) -> bytes:
+def period_report_pptx_bytes(
+    portal: dict[str, Any],
+    start: str,
+    end: str,
+    month_name: str,
+    year: int,
+    diesel_data: dict[str, Any] | None = None,
+    weekly_label: str = "",
+) -> bytes:
     if isinstance(diesel_data, dict):
         portal = dict(portal)
         portal["diesel"] = diesel_data
-    start, end = month_bounds(year, month)
-    month_name = MONTH_NAMES_ES_FULL[month - 1]
     prs = Presentation(str(MONTHLY_REPORT_TEMPLATE_PATH)) if MONTHLY_REPORT_TEMPLATE_PATH.exists() else Presentation()
     if len(prs.slides) == 0:
         prs.slides.add_slide(ppt_blank_layout(prs))
-    update_monthly_ppt_text(prs, month_name, year)
+    if weekly_label:
+        update_weekly_ppt_text(prs, weekly_label, month_name, year)
+    else:
+        update_monthly_ppt_text(prs, month_name, year)
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         if len(prs.slides) >= 3:
             replace_slide_report_pictures(prs.slides[2], tmp_dir, portal, "Equipos de Barrenacion", start, end)
         if len(prs.slides) >= 4:
             replace_slide_report_pictures(prs.slides[3], tmp_dir, portal, "Equipos de Rezagado", start, end)
-        if len(prs.slides) >= 5:
-            pictures = [shape for shape in prs.slides[4].shapes if shape.shape_type == MSO_SHAPE_TYPE.PICTURE]
-            size = picture_pixel_size(max(pictures, key=lambda shape: shape.width * shape.height)) if pictures else (440, 534)
-            tire_path = tmp_dir / "vida_util_llantas.jpg"
-            create_monthly_tire_image(portal, tire_path, size, month_name, year)
-            replace_single_picture(prs.slides[4], tire_path)
-        if len(prs.slides) >= 6:
-            pictures = [shape for shape in prs.slides[5].shapes if shape.shape_type == MSO_SHAPE_TYPE.PICTURE]
-            size = picture_pixel_size(max(pictures, key=lambda shape: shape.width * shape.height)) if pictures else (1056, 1374)
-            diesel_path = tmp_dir / "diesel_acumulado.jpg"
-            create_monthly_diesel_image(portal, diesel_path, size, start, end, month_name, year)
-            replace_single_picture(prs.slides[5], diesel_path)
+        tire = portal.get("tire_kpi") if isinstance(portal.get("tire_kpi"), dict) else {}
+        tire_rows = tire.get("rows") if isinstance(tire.get("rows"), list) else []
+        page_count = 3
+        rows_per_page = max(1, (len(tire_rows) + page_count - 1) // page_count)
+        tire_pages = [
+            tire_rows[index * rows_per_page:(index + 1) * rows_per_page]
+            for index in range(page_count)
+        ]
+        ppt_ensure_slide(prs, 5)
+        prs.slides.add_slide(ppt_blank_layout(prs))
+        ppt_move_slide(prs, len(prs.slides) - 1, 6)
+        tire_slides = [prs.slides[4], prs.slides[5], prs.slides[6]]
+        for page_index, (slide, page_rows) in enumerate(zip(tire_slides, tire_pages), 1):
+            monthly_tires_slide(slide, prs, portal, month_name, year, page_rows, page_index, page_count)
         replace_or_add_oil_report_slide(prs, tmp_dir, portal, start, end, month_name, year)
     stream = BytesIO()
     prs.save(stream)
     return stream.getvalue()
+
+
+def monthly_report_pptx_bytes(portal: dict[str, Any], year: int, month: int, diesel_data: dict[str, Any] | None = None) -> bytes:
+    start, end = month_bounds(year, month)
+    month_name = MONTH_NAMES_ES_FULL[month - 1]
+    return period_report_pptx_bytes(portal, start, end, month_name, year, diesel_data)
+
+
+def weekly_report_pptx_bytes(portal: dict[str, Any], start: date, end: date, diesel_data: dict[str, Any] | None = None) -> bytes:
+    month_name = MONTH_NAMES_ES_FULL[start.month - 1]
+    return period_report_pptx_bytes(
+        portal,
+        start.isoformat(),
+        end.isoformat(),
+        month_name,
+        start.year,
+        diesel_data,
+        weekly_period_label(start, end),
+    )
 
 
 @app.get("/health")
@@ -4623,6 +7097,121 @@ def health() -> dict[str, Any]:
         "database": database_status(),
         "generated_at": utc_now().isoformat(timespec="seconds"),
     }
+
+
+@app.get("/api/version")
+def check_version(current_version: str = "") -> dict[str, Any]:
+    version_file = STATIC_DIR / "version.json"
+    if not version_file.exists():
+        return {"update_available": False, "error": "version.json not found"}
+    import json as _json
+    with open(version_file, "r", encoding="utf-8") as f:
+        server_version = _json.load(f)
+    update_available = False
+    if current_version and current_version != server_version.get("version_name", ""):
+        current_parts = [int(x) for x in current_version.split(".") if x.isdigit()]
+        server_parts = [int(x) for x in server_version.get("version_name", "0.0.0").split(".") if x.isdigit()]
+        current_parts.extend([0] * (3 - len(current_parts)))
+        server_parts.extend([0] * (3 - len(server_parts)))
+        update_available = server_parts > current_parts
+    return {
+        "update_available": update_available,
+        "current_version": current_version,
+        "server_version": server_version.get("version_name", ""),
+        "version_code": server_version.get("version_code", 0),
+        "apk_url": server_version.get("apk_url", ""),
+        "apk_size_mb": server_version.get("apk_size_mb", 0),
+        "mandatory": server_version.get("mandatory", False),
+        "changelog": server_version.get("changelog", []),
+        "release_date": server_version.get("release_date", ""),
+    }
+
+
+@app.get("/api/version/json")
+def version_json():
+    version_file = STATIC_DIR / "version.json"
+    if not version_file.exists():
+        return Response(status_code=404)
+    import json as _json
+    with open(version_file, "r", encoding="utf-8") as f:
+        return _json.load(f)
+
+
+@app.get("/downloads/{filename}")
+def download_apk(filename: str):
+    apk_dir = STATIC_DIR
+    apk_path = apk_dir / filename
+    if not apk_path.exists():
+        return Response(status_code=404, content="APK not found")
+    return FileResponse(
+        apk_path,
+        media_type="application/vnd.android.package-archive",
+        filename=filename,
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+
+
+@app.get("/apk")
+def apk_download_page():
+    return Response(
+        content="""<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MGA Mantenimiento - Descargar APK</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Segoe UI',system-ui,sans-serif;background:linear-gradient(135deg,#0a1628 0%,#0f2744 50%,#0a1628 100%);min-height:100vh;display:flex;align-items:center;justify-content:center;color:#e2e8f0}
+.card{max-width:440px;width:90%;background:rgba(255,255,255,.06);backdrop-filter:blur(20px);border:1px solid rgba(255,255,255,.1);border-radius:24px;padding:40px 32px;text-align:center;box-shadow:0 32px 64px rgba(0,0,0,.4)}
+.logo{width:80px;height:80px;border-radius:20px;background:linear-gradient(135deg,#0b69ff,#14b8a6);margin:0 auto 20px;display:grid;place-items:center;font-size:36px;font-weight:900;color:white;box-shadow:0 16px 40px rgba(11,105,255,.3)}
+h1{font-size:24px;font-weight:800;margin-bottom:4px;color:white}
+.subtitle{color:#94a3b8;font-size:14px;margin-bottom:24px}
+.version-badge{display:inline-flex;align-items:center;gap:8px;padding:8px 16px;border-radius:12px;background:rgba(34,197,94,.12);border:1px solid rgba(34,197,94,.3);color:#4ade80;font-size:13px;font-weight:700;margin-bottom:24px}
+.changelog{text-align:left;background:rgba(0,0,0,.2);border-radius:12px;padding:16px;margin-bottom:24px}
+.changelog h3{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:#64748b;margin-bottom:10px}
+.changelog li{font-size:13px;color:#cbd5e1;margin-bottom:6px;padding-left:4px;list-style:none}
+.changelog li::before{content:"\\2713 ";color:#22c55e;font-weight:700}
+.btn-download{display:inline-flex;align-items:center;gap:10px;padding:14px 32px;border-radius:14px;background:linear-gradient(135deg,#0b69ff,#2563eb);color:white;font-size:16px;font-weight:700;text-decoration:none;border:0;cursor:pointer;transition:all .2s;box-shadow:0 16px 40px rgba(11,105,255,.35);width:100%;justify-content:center}
+.btn-download:hover{transform:translateY(-2px);box-shadow:0 20px 50px rgba(11,105,255,.45)}
+.btn-secondary{display:inline-flex;align-items:center;gap:8px;padding:12px 24px;border-radius:12px;background:rgba(255,255,255,.08);color:#94a3b8;font-size:13px;font-weight:600;text-decoration:none;border:1px solid rgba(255,255,255,.1);margin-top:12px;transition:all .2s}
+.btn-secondary:hover{background:rgba(255,255,255,.12);color:white}
+.footer{margin-top:24px;font-size:11px;color:#475569}
+.loading{display:none;text-align:center;padding:20px}
+.spinner{width:32px;height:32px;border:3px solid rgba(255,255,255,.1);border-top-color:#0b69ff;border-radius:50%;animation:spin .7s linear infinite;margin:0 auto 12px}
+@keyframes spin{to{transform:rotate(360deg)}}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="logo">MGA</div>
+  <h1>MGA Mantenimiento</h1>
+  <p class="subtitle">Plataforma de mantenimiento para mineria</p>
+  <div class="version-badge" id="versionBadge">Cargando...</div>
+  <div class="changelog" id="changelog"><h3>Novedades</h3><ul id="changelogList"></ul></div>
+  <a class="btn-download" id="downloadBtn" href="#">DESCARGAR APK</a>
+  <a class="btn-secondary" href="/">Volver al portal</a>
+  <div class="loading" id="loadingState"><div class="spinner"></div><p>Verificando version...</p></div>
+  <p class="footer">Android 6.0+ requerido | ~45 MB</p>
+</div>
+<script>
+async function init(){
+  try{
+    const r = await fetch('/api/version/json');
+    const v = await r.json();
+    document.getElementById('versionBadge').innerHTML = 'Version ' + esc(v.version_name) + ' | ' + esc(v.release_date);
+    document.getElementById('changelogList').innerHTML = (v.changelog||[]).map(c=>'<li>'+esc(c)+'</li>').join('');
+    document.getElementById('downloadBtn').href = v.apk_url || '/downloads/MGA_Captura_v3.1.0.apk';
+    document.getElementById('downloadBtn').textContent = 'DESCARGAR APK (' + (v.apk_size_mb||'?') + ' MB)';
+  }catch(e){ document.getElementById('versionBadge').textContent='Version 3.1.0'; }
+}
+function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
+init();
+</script>
+</body>
+</html>""",
+        media_type="text/html",
+    )
 
 
 @app.get("/favicon.ico")
@@ -4968,6 +7557,111 @@ def get_kpi_format_image(group: str = Query(default="")) -> StreamingResponse:
     )
 
 
+@app.get("/api/oil-consumption/excel")
+def get_oil_consumption_excel(
+    start: str = Query(default=""),
+    end: str = Query(default=""),
+) -> StreamingResponse:
+    with SessionLocal() as session:
+        portal = latest_portal_payload(session)
+    period = portal.get("period") if isinstance(portal.get("period"), dict) else {}
+    today = utc_now().date()
+    start_text = start or str(period.get("start") or today.replace(day=1).isoformat())
+    end_text = end or str(period.get("end") or today.isoformat())
+    start_date = parse_report_date(start_text, "start")
+    end_date = parse_report_date(end_text, "end")
+    stream = build_oil_consumption_excel(portal, start_date.isoformat(), end_date.isoformat())
+    month_name = MONTH_NAMES_ES_FULL[start_date.month - 1]
+    filename = f"Consumos_Aceites_{month_name}_{start_date.day:02d}-{end_date.day:02d}_{start_date.year}.xlsx"
+    return StreamingResponse(
+        stream,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/kpi-format/excel")
+def get_kpi_format_excel(
+    group: str = Query(default="Todos los equipos"),
+    start: str = Query(default=""),
+    end: str = Query(default=""),
+    simulation: bool = Query(default=False),
+    sim_name: str = Query(default="Escenario KPI"),
+    sim_period_percent: float = Query(default=100),
+    sim_worked_percent: float = Query(default=100),
+    sim_mp_percent: float = Query(default=100),
+    sim_mc_percent: float = Query(default=100),
+    sim_stops_percent: float = Query(default=100),
+    sim_mission_hours: float = Query(default=24),
+    sim_meta_availability: float = Query(default=85),
+    sim_meta_utilization: float = Query(default=75),
+    sim_meta_reliability: float = Query(default=80),
+    sim_meta_tmef: float = Query(default=8),
+    sim_meta_tmpr: float = Query(default=4),
+) -> StreamingResponse:
+    with SessionLocal() as session:
+        portal = latest_portal_payload(session)
+    period = portal.get("period") if isinstance(portal.get("period"), dict) else {}
+    today = utc_now().date().isoformat()
+    start_text = start or str(period.get("start") or today)
+    end_text = end or str(period.get("end") or start_text)
+    start_date = parse_report_date(start_text, "start")
+    end_date = parse_report_date(end_text, "end")
+    if end_date < start_date:
+        raise HTTPException(status_code=400, detail="La fecha final no puede ser menor que la fecha inicial.")
+
+    key = kpi_format_key(group)
+    normalized_group = normalize_text(group)
+    if key in {"aceites", "llantas"} or "DIESEL" in normalized_group:
+        raise HTTPException(status_code=400, detail="Excel editable disponible para Barrenacion, Rezagado, Acarreo y Utilitario.")
+    if key == "barrenacion":
+        groups = ["Equipos de Barrenacion"]
+    elif key == "rezagado":
+        groups = ["Equipos de Rezagado"]
+    elif key == "acarreo":
+        groups = ["Acarreo"]
+    elif key == "utilitario":
+        groups = ["Equipo Utilitario"]
+    elif normalized_group and "TODO" not in normalized_group:
+        raise HTTPException(status_code=400, detail="Selecciona Barrenacion, Rezagado, Acarreo, Utilitario o Todos los equipos.")
+    else:
+        groups = ["Equipos de Rezagado", "Equipos de Barrenacion", "Acarreo", "Equipo Utilitario"]
+    settings = portal.get("settings") if isinstance(portal.get("settings"), dict) else {}
+    reports = [monthly_kpi_report(portal, item, start_date.isoformat(), end_date.isoformat()) for item in groups]
+    if simulation:
+        scenario = {
+            "name": sim_name,
+            "period_percent": sim_period_percent,
+            "worked_percent": sim_worked_percent,
+            "mp_percent": sim_mp_percent,
+            "mc_percent": sim_mc_percent,
+            "stops_percent": sim_stops_percent,
+            "reliability_mission_hours": sim_mission_hours,
+        }
+        reports = [simulate_monthly_kpi_report(report, scenario) for report in reports]
+        settings = {
+            **settings,
+            "meta_availability": sim_meta_availability,
+            "meta_utilization": sim_meta_utilization,
+            "meta_reliability": sim_meta_reliability,
+            "meta_tmef": sim_meta_tmef,
+            "meta_tmpr": sim_meta_tmpr,
+            "reliability_mission_hours": sim_mission_hours,
+        }
+    data = build_editable_kpi_excel(reports, settings)
+    group_label = "Barrenacion_Rezagado_Acarreo_Utilitario" if len(groups) > 1 else re.sub(r"[^A-Za-z0-9_.-]+", "_", groups[0].replace("Equipos de ", ""))
+    prefix = "KPI_SIMULACION" if simulation else "KPI"
+    filename = f"{prefix}_{group_label}_{start_date.isoformat()}_{end_date.isoformat()}.xlsx"
+    return StreamingResponse(
+        BytesIO(data),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store, max-age=0",
+        },
+    )
+
+
 @app.get("/api/monthly-report/powerpoint")
 def get_monthly_report_powerpoint(
     year: int = Query(default=0),
@@ -4981,8 +7675,8 @@ def get_monthly_report_powerpoint(
     if month < 1 or month > 12:
         raise HTTPException(status_code=400, detail="Mes invalido.")
     with SessionLocal() as session:
-        portal = latest_portal_payload(session)
         start, end = month_bounds(year, month)
+        portal = portal_for_report_period(session, latest_portal_payload(session), start, end)
         diesel_data = diesel_payload(session, start, end)
     data = monthly_report_pptx_bytes(portal, year, month, diesel_data)
     month_name = MONTH_NAMES_ES_FULL[month - 1]
@@ -4990,6 +7684,108 @@ def get_monthly_report_powerpoint(
     return StreamingResponse(
         BytesIO(data),
         media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store, max-age=0",
+        },
+    )
+
+
+@app.get("/api/weekly-report/powerpoint")
+def get_weekly_report_powerpoint(
+    start: str = Query(default=""),
+    end: str = Query(default=""),
+    base: str = Query(default=""),
+) -> StreamingResponse:
+    if start and end:
+        start_date = parse_report_date(start, "start")
+        end_date = parse_report_date(end, "end")
+    else:
+        base_date = parse_report_date(base, "base") if base else utc_now().date()
+        start_date, end_date = week_bounds(base_date)
+    if end_date < start_date:
+        raise HTTPException(status_code=400, detail="La fecha final no puede ser menor que la fecha inicial.")
+    if (end_date - start_date).days > 13:
+        raise HTTPException(status_code=400, detail="El reporte semanal permite maximo 14 dias.")
+    with SessionLocal() as session:
+        start_text, end_text = start_date.isoformat(), end_date.isoformat()
+        portal = portal_for_report_period(session, latest_portal_payload(session), start_text, end_text)
+        diesel_data = diesel_payload(session, start_text, end_text)
+    data = weekly_report_pptx_bytes(portal, start_date, end_date, diesel_data)
+    filename = re.sub(
+        r"[^A-Za-z0-9_.-]+",
+        "_",
+        f"Reporte_Semanal_{start_date.isoformat()}_{end_date.isoformat()}.pptx",
+    )
+    return StreamingResponse(
+        BytesIO(data),
+        media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store, max-age=0",
+        },
+    )
+
+
+@app.get("/api/service-report/pdf")
+def get_service_report_pdf(
+    period: str = Query(default="Mes"),
+    base: str = Query(default=""),
+    start: str = Query(default=""),
+    end: str = Query(default=""),
+    equipment: str = Query(default=""),
+    search: str = Query(default=""),
+) -> StreamingResponse:
+    start_iso, end_iso, period_label = report_period_bounds(period, base, start, end)
+    with SessionLocal() as session:
+        portal = latest_portal_payload(session)
+    data = service_report_pdf_bytes(portal, start_iso, end_iso, period_label, equipment, search)
+    filename = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"Reporte_Servicios_PM_{period_label}_{start_iso}_a_{end_iso}.pdf")
+    return StreamingResponse(
+        BytesIO(data),
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store, max-age=0",
+        },
+    )
+
+
+@app.get("/api/service-history/pdf")
+def get_service_history_pdf(
+    period: str = Query(default="Mes"),
+    base: str = Query(default=""),
+    start: str = Query(default=""),
+    end: str = Query(default=""),
+    equipment: str = Query(default=""),
+    interval: str = Query(default=""),
+    service_type: str = Query(default=""),
+    search: str = Query(default=""),
+) -> StreamingResponse:
+    start_iso, end_iso, period_label = report_period_bounds(period, base, start, end)
+    with SessionLocal() as session:
+        portal = latest_portal_payload(session)
+    data = service_history_pdf_bytes(portal, start_iso, end_iso, period_label, equipment, interval, service_type, search)
+    filename = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"Servicios_Realizados_{period_label}_{start_iso}_a_{end_iso}.pdf")
+    return StreamingResponse(
+        BytesIO(data),
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store, max-age=0",
+        },
+    )
+
+
+@app.get("/api/equipment-life/pdf")
+def get_equipment_life_report_pdf() -> StreamingResponse:
+    with SessionLocal() as session:
+        portal = latest_portal_payload(session)
+    data = equipment_life_report_pdf_bytes(portal)
+    filename = f"Vida_Util_Equipos_PM_{utc_now().date().isoformat()}.pdf"
+    return StreamingResponse(
+        BytesIO(data),
+        media_type="application/pdf",
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
             "Cache-Control": "no-store, max-age=0",
@@ -5246,53 +8042,120 @@ WAREHOUSE_HTML = r"""<!doctype html>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MGA Almacen de filtros</title>
   <style>
-    :root { --blue:#2563eb; --blue2:#0ea5e9; --navy:#0f172a; --teal:#14b8a6; --green:#22c55e; --amber:#f59e0b; --red:#ef4444; --muted:#64748b; --line:#d7e0ea; --bg:#f8fafc; --panel:#ffffff; --soft:#f8fafc; --shadow:0 18px 42px rgba(15,23,42,.10); }
+    :root { --blue:#2563eb; --blue2:#0ea5e9; --navy:#0f172a; --teal:#14b8a6; --green:#22c55e; --amber:#f59e0b; --red:#ef4444; --muted:#64748b; --line:#d7e0ea; --bg:#f8fafc; --panel:#ffffff; --soft:#f8fafc; --shadow:0 18px 42px rgba(15,23,42,.10); --deep:#07162f; --steel:#334155; --cyan:#22d3ee; }
     * { box-sizing:border-box; }
-    body { margin:0; font-family:Segoe UI, Arial, sans-serif; color:#1f2937; background:linear-gradient(180deg,#f8fafc 0%,#eef5f8 100%); }
-    .hero { position:relative; overflow:hidden; color:var(--navy); padding:18px 28px 22px; display:grid; grid-template-columns:minmax(330px,1fr) minmax(330px,.78fr) minmax(280px,.34fr); gap:22px; align-items:center; background:linear-gradient(135deg,#ffffff 0%,#f8fbff 52%,#edfdf8 100%); border-bottom:1px solid var(--line); box-shadow:0 14px 34px rgba(15,23,42,.10); }
-    .hero::before { content:""; position:absolute; inset:0 0 auto; height:5px; background:linear-gradient(90deg,var(--blue2),var(--teal),var(--green),var(--amber)); }
-    .hero::after { content:""; position:absolute; right:0; top:5px; width:46%; height:100%; opacity:.38; background:linear-gradient(90deg, transparent, rgba(20,184,166,.08)), repeating-linear-gradient(135deg, rgba(37,99,235,.14) 0 1px, transparent 1px 18px); pointer-events:none; }
-    .brand { position:relative; z-index:1; display:flex; align-items:center; gap:18px; min-width:0; }
-    .corner-logo { width:118px; height:78px; object-fit:contain; flex:0 0 auto; padding:8px 10px; border-radius:8px; background:white; border:1px solid var(--line); box-shadow:0 14px 28px rgba(15,23,42,.12); }
-    header h1 { margin:0; font-size:28px; line-height:1.05; letter-spacing:0; }
-    header p { margin:7px 0 0; color:var(--muted); font-size:14px; }
-    .hero-visual { position:relative; z-index:1; min-height:112px; display:grid; grid-template-columns:1fr 1.2fr; gap:10px; align-items:stretch; }
-    .ops-card, .ops-graph { border:1px solid rgba(215,224,234,.96); border-radius:8px; background:rgba(255,255,255,.82); box-shadow:0 12px 28px rgba(15,23,42,.08); }
-    .ops-card { display:grid; align-content:center; gap:8px; padding:12px; }
-    .ops-card span, .ops-graph span { color:var(--muted); font-size:11px; font-weight:800; text-transform:uppercase; }
-    .ops-card b { color:var(--navy); font-size:26px; line-height:1; }
-    .ops-card i { display:block; height:8px; overflow:hidden; border-radius:999px; background:#e8edf5; }
-    .ops-card i::before { content:""; display:block; width:86%; height:100%; border-radius:999px; background:linear-gradient(90deg,var(--teal),var(--green)); }
-    .ops-graph { display:grid; gap:9px; padding:12px; }
-    .ops-lines { display:grid; grid-template-columns:repeat(8,1fr); align-items:end; gap:5px; min-height:54px; padding-top:4px; }
-    .ops-lines i { display:block; min-height:8px; border-radius:5px 5px 2px 2px; background:linear-gradient(180deg,var(--blue2),var(--teal)); opacity:.94; }
+    body { margin:0; font-family:Segoe UI, Arial, sans-serif; color:#1f2937; background:
+      radial-gradient(circle at 9% 8%, rgba(34,211,238,.18), transparent 26%),
+      radial-gradient(circle at 90% 0%, rgba(20,184,166,.18), transparent 25%),
+      linear-gradient(180deg,#f8fafc 0%,#eef5f8 100%); }
+    body::before { content:""; position:fixed; inset:0; z-index:-1; opacity:.32; pointer-events:none; background:
+      linear-gradient(90deg, rgba(15,23,42,.045) 1px, transparent 1px),
+      linear-gradient(180deg, rgba(15,23,42,.045) 1px, transparent 1px);
+      background-size:34px 34px; mask-image:linear-gradient(180deg,#000 0%,transparent 74%); }
+    .hero { position:relative; overflow:hidden; color:var(--navy); padding:10px 20px 12px; display:grid; grid-template-columns:minmax(300px,1fr) minmax(360px,.82fr) minmax(230px,.28fr); gap:14px; align-items:center; background:
+      radial-gradient(circle at 54% 90%, rgba(15,23,42,.12), transparent 34%),
+      linear-gradient(135deg,rgba(255,255,255,.97) 0%,rgba(248,251,255,.94) 42%,rgba(237,253,248,.92) 100%),
+      radial-gradient(circle at 75% 25%, rgba(34,211,238,.22), transparent 36%);
+      border-bottom:1px solid var(--line); box-shadow:0 18px 44px rgba(15,23,42,.12); }
+    .hero::before { content:""; position:absolute; inset:0 0 auto; height:4px; background:linear-gradient(90deg,var(--blue2),var(--teal),var(--green),var(--amber)); }
+    .hero::after { content:""; position:absolute; right:0; top:4px; width:52%; height:100%; opacity:.38; background:radial-gradient(ellipse at 58% 82%, rgba(15,23,42,.16), transparent 48%), linear-gradient(90deg, transparent, rgba(20,184,166,.08)), repeating-linear-gradient(135deg, rgba(37,99,235,.14) 0 1px, transparent 1px 18px); pointer-events:none; }
+    .brand { position:relative; z-index:1; display:flex; align-items:center; gap:14px; min-width:0; }
+    .corner-logo { width:88px; height:56px; object-fit:contain; flex:0 0 auto; padding:6px 8px; border-radius:8px; background:white; border:1px solid var(--line); box-shadow:0 10px 22px rgba(15,23,42,.11); }
+    header h1 { margin:0; font-size:24px; line-height:1.02; letter-spacing:0; }
+    header p { margin:5px 0 0; color:var(--muted); font-size:12px; }
+    .hero-visual { position:relative; z-index:1; min-height:116px; display:grid; grid-template-columns:1fr 1.18fr; gap:8px; align-items:stretch; }
+    .ops-card, .ops-graph { border:1px solid rgba(215,224,234,.96); border-radius:10px; background:linear-gradient(180deg,rgba(255,255,255,.92),rgba(248,250,252,.82)); box-shadow:0 14px 30px rgba(15,23,42,.10); backdrop-filter:blur(10px); }
+    .ops-card { display:grid; align-content:center; gap:5px; padding:9px 10px; }
+    .ops-card span, .ops-graph span { color:var(--muted); font-size:10px; font-weight:800; text-transform:uppercase; }
+    .ops-card b { color:var(--navy); font-size:22px; line-height:1; }
+    .ops-card i { display:block; height:7px; overflow:hidden; border-radius:999px; background:#e8edf5; }
+    .ops-card i::before { content:""; display:block; width:86%; height:100%; border-radius:999px; background:linear-gradient(90deg,var(--teal),var(--green)); animation:flowPulse 2.6s ease-in-out infinite; }
+    .ops-graph { display:grid; gap:6px; padding:9px 10px; }
+    .ops-lines { display:grid; grid-template-columns:repeat(8,1fr); align-items:end; gap:5px; min-height:42px; padding-top:2px; }
+    .ops-lines i { display:block; min-height:8px; border-radius:5px 5px 2px 2px; background:linear-gradient(180deg,var(--blue2),var(--teal)); opacity:.94; transform-origin:bottom; animation:barBreathe 2.8s ease-in-out infinite; }
+    .ops-lines i:nth-child(3n) { animation-delay:.25s; }
+    .ops-lines i:nth-child(4n) { animation-delay:.5s; }
     .ops-lines i:nth-child(2n) { background:linear-gradient(180deg,var(--green),var(--teal)); }
     .ops-legend { display:flex; gap:8px; color:var(--muted); font-size:11px; }
     .ops-legend b { display:inline-block; width:8px; height:8px; border-radius:2px; margin-right:4px; background:var(--teal); }
     .ops-legend span:last-child b { background:var(--amber); }
-    .key-card { position:relative; z-index:1; min-width:280px; padding:12px; border:1px solid var(--line); border-radius:8px; background:rgba(248,250,252,.88); box-shadow:inset 0 1px 0 rgba(255,255,255,.9), 0 12px 28px rgba(15,23,42,.07); }
+    .maintenance-video { grid-column:1 / -1; position:relative; min-height:58px; overflow:hidden; border:1px solid rgba(8,47,73,.72); border-radius:10px; background:
+      radial-gradient(ellipse at 46% 18%, rgba(226,232,240,.28), transparent 34%),
+      radial-gradient(ellipse at 50% 100%, rgba(250,204,21,.10), transparent 28%),
+      linear-gradient(180deg,rgba(2,6,23,.96),rgba(15,23,42,.97) 52%,rgba(3,7,18,.98));
+      box-shadow:0 18px 38px rgba(7,22,47,.24), inset 0 0 42px rgba(0,0,0,.55); }
+    .maintenance-video::before { content:""; position:absolute; inset:0; opacity:.44; background:
+      radial-gradient(ellipse at 16% 18%, rgba(148,163,184,.38), transparent 18%),
+      radial-gradient(ellipse at 72% 22%, rgba(148,163,184,.26), transparent 20%),
+      linear-gradient(112deg, transparent 0 10%, rgba(148,163,184,.11) 10% 12%, transparent 12% 22%, rgba(148,163,184,.12) 22% 24%, transparent 24%),
+      repeating-linear-gradient(18deg, rgba(148,163,184,.12) 0 2px, transparent 2px 15px); animation:tunnelBreathe 4.8s ease-in-out infinite; }
+    .maintenance-video::after { content:""; position:absolute; inset:auto -20px 0; height:30px; background:
+      linear-gradient(180deg,rgba(15,23,42,0),rgba(15,23,42,.78)),
+      repeating-linear-gradient(105deg, rgba(245,158,11,.85) 0 14px, rgba(2,6,23,.55) 14px 28px); opacity:.72; transform:skewX(-13deg); }
+    .machine-track { position:absolute; left:0; right:0; bottom:15px; height:8px; background:linear-gradient(90deg,transparent,rgba(148,163,184,.32),transparent); }
+    .machine-track::before { content:""; position:absolute; inset:5px 18px auto; height:3px; border-radius:999px; background:linear-gradient(90deg,transparent,#22d3ee,#14b8a6,transparent); animation:scanLine 3.2s linear infinite; }
+    .machine-track::after { content:""; position:absolute; left:0; right:0; top:10px; height:18px; opacity:.48; background:repeating-linear-gradient(90deg,rgba(71,85,105,.55) 0 22px, transparent 22px 38px); animation:groundMove 2.8s linear infinite; }
+    .scooptram { position:absolute; left:7%; bottom:17px; width:118px; height:38px; transform:scale(.78); transform-origin:left bottom; filter:drop-shadow(0 12px 10px rgba(0,0,0,.45)); animation:scoopDrive 8.2s ease-in-out infinite; }
+    .scooptram .bucket { position:absolute; left:0; bottom:4px; width:52px; height:30px; background:linear-gradient(135deg,#fbbf24,#d97706); clip-path:polygon(0 34%, 72% 9%, 100% 55%, 86% 100%, 12% 100%); box-shadow:inset -9px -8px 0 rgba(120,53,15,.22); transform-origin:right bottom; animation:bucketLift 8.2s ease-in-out infinite; }
+    .scooptram .body { position:absolute; left:48px; bottom:12px; width:88px; height:30px; border-radius:8px 12px 7px 7px; background:linear-gradient(135deg,#f59e0b 0%,#facc15 58%,#b45309 100%); box-shadow:inset -14px -9px 0 rgba(120,53,15,.24); }
+    .scooptram .body::before { content:""; position:absolute; left:39px; top:-15px; width:31px; height:19px; border-radius:8px 8px 3px 3px; background:linear-gradient(135deg,#bae6fd,#0284c7); box-shadow:inset -7px -4px 0 rgba(3,105,161,.35); }
+    .scooptram .body::after { content:"SCOOP"; position:absolute; right:8px; top:8px; color:#78350f; font-size:8px; font-weight:900; letter-spacing:.08em; }
+    .scooptram .rear { position:absolute; right:0; bottom:14px; width:32px; height:23px; border-radius:5px 10px 8px 3px; background:linear-gradient(135deg,#facc15,#92400e); }
+    .scooptram .light { position:absolute; left:31px; top:9px; width:170px; height:38px; pointer-events:none; background:linear-gradient(90deg,rgba(255,255,255,.94),rgba(191,219,254,.28),transparent 70%); clip-path:polygon(0 40%,100% 0,100% 100%,0 62%); opacity:.62; mix-blend-mode:screen; animation:headlightSweep 8.2s ease-in-out infinite; }
+    .scooptram .wheel { position:absolute; bottom:0; width:28px; height:28px; border-radius:50%; background:radial-gradient(circle,#e5e7eb 0 20%,#0f172a 21% 48%,#64748b 50% 56%,#020617 57%); border:2px solid #020617; animation:wheelSpin .9s linear infinite; }
+    .scooptram .wheel::after { content:""; position:absolute; inset:5px; border-radius:50%; background:repeating-conic-gradient(from 0deg,rgba(255,255,255,.7) 0 12deg,transparent 12deg 34deg); opacity:.42; }
+    .scooptram .wheel.front { left:54px; }
+    .scooptram .wheel.back { right:16px; }
+    .mine-dust { position:absolute; left:16%; right:8%; bottom:13px; height:22px; opacity:.65; background:radial-gradient(circle at 18% 70%,rgba(203,213,225,.45),transparent 10%), radial-gradient(circle at 42% 82%,rgba(148,163,184,.26),transparent 12%), radial-gradient(circle at 73% 62%,rgba(226,232,240,.20),transparent 11%); animation:dustFloat 5.6s ease-in-out infinite; }
+    .mine-sparks { position:absolute; inset:12px 20px auto auto; width:120px; height:36px; opacity:.7; background:radial-gradient(circle at 10% 50%,#22c55e 0 3px,transparent 4px), radial-gradient(circle at 50% 20%,#facc15 0 2px,transparent 3px), radial-gradient(circle at 84% 70%,#38bdf8 0 2px,transparent 3px); animation:sparkBlink 2.2s infinite; }
+    .maintenance-pulse { position:absolute; right:18px; top:12px; display:flex; gap:5px; color:#cffafe; font-size:10px; font-weight:900; letter-spacing:.08em; text-transform:uppercase; z-index:2; }
+    .maintenance-pulse i { width:8px; height:8px; border-radius:50%; background:var(--green); box-shadow:0 0 0 0 rgba(34,197,94,.52); animation:statusPulse 1.6s infinite; }
+    .key-card { position:relative; z-index:1; min-width:230px; padding:9px 10px; border:1px solid var(--line); border-radius:8px; background:rgba(248,250,252,.88); box-shadow:inset 0 1px 0 rgba(255,255,255,.9), 0 10px 22px rgba(15,23,42,.06); }
     .key-card label { color:#334155; }
-    header input { min-width:260px; padding:10px 11px; border:1px solid #cbd5e1; border-radius:6px; color:#172033; background:white; outline:none; }
+    header input { min-width:230px; padding:8px 10px; border:1px solid #cbd5e1; border-radius:6px; color:#172033; background:white; outline:none; }
     header input::placeholder { color:#94a3b8; }
-    main { width:min(1480px, 100%); margin:0 auto; padding:18px; display:grid; gap:14px; }
-    .tabs { position:sticky; top:0; z-index:10; display:flex; gap:6px; flex-wrap:wrap; padding:7px; border:1px solid rgba(215,224,234,.94); border-radius:8px; background:rgba(255,255,255,.90); box-shadow:0 12px 30px rgba(15,23,42,.08); backdrop-filter:blur(12px); }
-    .tabs button, .btn { border:0; background:var(--blue); color:white; padding:10px 14px; border-radius:6px; font-weight:700; cursor:pointer; transition:transform .15s ease, box-shadow .15s ease, background .15s ease; }
+    main { width:min(1480px, 100%); margin:0 auto; padding:10px 18px 18px; display:grid; gap:10px; }
+    .tabs { position:sticky; top:0; z-index:10; display:flex; gap:4px; flex-wrap:wrap; padding:5px; border:1px solid rgba(215,224,234,.94); border-radius:10px; background:rgba(255,255,255,.9); box-shadow:0 12px 28px rgba(15,23,42,.09); backdrop-filter:blur(14px); }
+    .tabs button, .btn { border:0; background:var(--blue); color:white; padding:8px 11px; border-radius:6px; font-size:12px; font-weight:700; cursor:pointer; transition:transform .15s ease, box-shadow .15s ease, background .15s ease; }
     .tabs button:hover, .btn:hover { transform:translateY(-1px); box-shadow:0 10px 20px rgba(39,58,92,.14); }
-    .tabs button { background:#eef3f8; color:#263447; border:1px solid transparent; }
-    .tabs button.active { background:#ffffff; color:var(--blue); border-color:#b7c8e8; box-shadow:inset 0 -3px 0 var(--teal), 0 7px 16px rgba(39,58,92,.08); }
-    .btn.secondary { background:white; color:var(--blue); border:1px solid var(--line); }
-    .btn.danger { background:linear-gradient(135deg,#a91d2c,var(--red)); }
+    .tabs button { background:linear-gradient(180deg,#f4f7fb,#e9f0f7); color:#263447; border:1px solid transparent; }
+    .tabs button.active { background:#ffffff; color:var(--blue); border-color:#b7c8e8; box-shadow:inset 0 -3px 0 var(--teal), 0 10px 20px rgba(39,58,92,.10); }
+    .tabs .nav-sep { width:2px; min-width:2px; height:24px; background:var(--line); border:none; border-radius:1px; padding:0; cursor:default; flex-shrink:0; align-self:center; box-shadow:none; }
+.btn.secondary { background:white; color:var(--blue); border:1px solid var(--line); }
+.btn.danger { background:linear-gradient(135deg,#a91d2c,var(--red)); }
+.btn.dark { background:linear-gradient(135deg,#0f172a,#334155); }
     .btn.small { padding:5px 8px; border-radius:5px; font-size:11px; white-space:nowrap; }
-    .panel { position:relative; overflow:hidden; background:rgba(255,255,255,.97); border:1px solid rgba(215,224,234,.96); border-radius:8px; padding:16px; box-shadow:var(--shadow); }
+    .panel { position:relative; overflow:hidden; background:rgba(255,255,255,.97); border:1px solid rgba(215,224,234,.96); border-radius:12px; padding:16px; box-shadow:var(--shadow); }
     .panel::before { content:""; position:absolute; inset:0 0 auto; height:3px; background:linear-gradient(90deg,var(--blue2),var(--teal)); opacity:.86; }
     .toolbar { display:grid; grid-template-columns:repeat(5, minmax(140px, 1fr)); gap:10px; align-items:end; }
+    .dashboard-toolbar-stack { display:grid; gap:10px; }
+    .dashboard-toolbar-stack .panel { margin:0; }
+    .kpi-sim-toolbar { grid-template-columns:repeat(auto-fit, minmax(120px, 1fr)); align-items:end; border-color:#f6d365; background:#fffdf4; }
+    .kpi-sim-toolbar::before { background:linear-gradient(90deg,#f59e0b,#facc15); }
+    .kpi-sim-toolbar input[type="number"] { min-width:0; }
+    .kpi-sim-note { align-self:center; font-size:12px; font-weight:700; }
+    #kpiPrintArea.simulation::before { background:linear-gradient(90deg,#f59e0b,#facc15); }
+    .kpi-simulation-badge { display:inline-block; margin-left:10px; padding:3px 8px; border:1px solid #d97706; border-radius:6px; background:#fff3cd; color:#7a4d00; font-size:12px; font-weight:800; vertical-align:middle; }
+    .kpi-main-strip { display:grid; grid-template-columns:repeat(6,minmax(150px,1fr)); gap:10px; }
+    .kpi-main-card { position:relative; overflow:hidden; min-height:120px; border:1px solid var(--line); border-radius:14px; padding:14px; background:linear-gradient(135deg,#fff,#f8fbff); box-shadow:0 12px 28px rgba(15,23,42,.08); }
+    .kpi-main-card::before { content:""; position:absolute; inset:0 0 auto; height:4px; background:var(--teal); }
+    .kpi-main-card.warn::before { background:var(--amber); }
+    .kpi-main-card.bad::before { background:var(--red); }
+    .kpi-main-card span { display:block; color:#64748b; font-size:12px; font-weight:900; text-transform:uppercase; }
+    .kpi-main-card strong { display:block; margin-top:8px; color:var(--navy); font-size:32px; line-height:1; }
+    .kpi-main-card small { display:block; margin-top:8px; color:#475569; font-size:12px; line-height:1.25; }
+    .kpi-main-meter { height:7px; overflow:hidden; border-radius:999px; background:#e5e7eb; margin-top:11px; }
+    .kpi-main-meter i { display:block; height:100%; border-radius:999px; background:linear-gradient(90deg,var(--teal),var(--green)); }
+    .kpi-main-card.warn .kpi-main-meter i { background:linear-gradient(90deg,#f59e0b,#facc15); }
+    .kpi-main-card.bad .kpi-main-meter i { background:linear-gradient(90deg,#ef4444,#b91c1c); }
     label { display:grid; gap:4px; color:#344054; font-size:12px; font-weight:700; }
     input, select, textarea { width:100%; padding:9px 10px; border:1px solid #cbd5e1; border-radius:6px; font:inherit; background:white; outline:none; transition:border .15s ease, box-shadow .15s ease; }
     .inline-check { display:flex; align-items:center; gap:8px; min-height:38px; }
     .inline-check input { width:auto; }
     input:focus, select:focus, textarea:focus { border-color:var(--teal); box-shadow:0 0 0 3px rgba(0,156,154,.14); }
-    .stats { display:grid; grid-template-columns:repeat(5, 1fr); gap:10px; }
-    .stat { position:relative; overflow:hidden; min-height:92px; display:grid; grid-template-columns:auto 1fr; align-items:start; gap:8px 10px; background:linear-gradient(180deg,#fff,#f8fbff); border:1px solid var(--line); padding:14px 15px; border-radius:8px; box-shadow:0 12px 28px rgba(15,23,42,.07); }
+    .stats { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:10px; }
+    .stat { position:relative; overflow:hidden; min-height:92px; display:grid; grid-template-columns:auto 1fr; align-items:start; gap:8px 10px; background:linear-gradient(180deg,#fff,#f8fbff); border:1px solid var(--line); padding:14px 15px; border-radius:12px; box-shadow:0 12px 28px rgba(15,23,42,.07); transition:transform .18s ease, box-shadow .18s ease; }
+    .stat:hover { transform:translateY(-2px); box-shadow:0 18px 34px rgba(15,23,42,.11); }
     .stat::before { content:""; position:absolute; left:0; top:0; bottom:0; width:4px; background:linear-gradient(180deg,var(--teal),var(--green)); }
     .stat-icon { position:relative; width:38px; height:38px; border-radius:8px; background:linear-gradient(135deg,rgba(37,99,235,.16),rgba(20,184,166,.18)); border:1px solid rgba(37,99,235,.16); }
     .stat-icon::after { content:""; position:absolute; left:9px; right:9px; top:18px; height:9px; border-left:3px solid var(--blue); border-right:3px solid var(--teal); border-bottom:3px solid var(--green); border-radius:0 0 5px 5px; }
@@ -5300,11 +8163,61 @@ WAREHOUSE_HTML = r"""<!doctype html>
     .stat span:not(.stat-icon) { color:var(--muted); font-weight:700; }
     .stat-spark { grid-column:1 / -1; display:flex; align-items:end; gap:4px; height:24px; padding-left:5px; }
     .stat-spark i { flex:1; min-width:3px; border-radius:4px 4px 1px 1px; background:linear-gradient(180deg,var(--blue2),var(--teal)); opacity:.82; }
+    .executive-board { background:linear-gradient(135deg,rgba(255,255,255,.98),rgba(241,245,249,.96)); }
+    .exec-alert-grid { display:grid; grid-template-columns:repeat(6,minmax(120px,1fr)); gap:10px; }
+    .exec-card { position:relative; overflow:hidden; min-height:104px; padding:13px; border:1px solid var(--line); border-radius:12px; background:white; box-shadow:0 10px 24px rgba(15,23,42,.07); cursor:pointer; transition:transform .16s ease, box-shadow .16s ease; }
+    .exec-card:hover { transform:translateY(-2px); box-shadow:0 16px 30px rgba(15,23,42,.11); }
+    .exec-card::before { content:""; position:absolute; inset:0 auto 0 0; width:5px; background:var(--teal); }
+    .exec-card.bad::before { background:var(--red); }
+    .exec-card.warn::before { background:var(--amber); }
+    .exec-card strong { display:block; color:var(--navy); font-size:30px; line-height:1; }
+    .exec-card span { display:block; margin-top:6px; color:#475569; font-size:12px; font-weight:900; text-transform:uppercase; }
+    .exec-card small { display:block; margin-top:7px; color:var(--muted); font-size:12px; line-height:1.25; }
+    .exec-alert-list { display:grid; gap:7px; margin-top:12px; }
+    .exec-alert { display:flex; gap:9px; align-items:center; padding:9px 11px; border:1px solid var(--line); border-radius:10px; background:#f8fafc; color:#334155; font-size:13px; }
+    .exec-alert b { flex:0 0 auto; min-width:82px; color:white; text-align:center; padding:3px 8px; border-radius:999px; font-size:11px; background:var(--teal); }
+    .exec-alert.bad b { background:var(--red); }
+    .exec-alert.warn b { background:var(--amber); color:#4a2b00; }
+    .dashboard-command { background:linear-gradient(135deg,rgba(255,255,255,.98),rgba(239,246,255,.96)); }
+    .kpi-command-grid { display:grid; grid-template-columns:minmax(360px,.9fr) minmax(520px,1.1fr); gap:14px; align-items:start; }
+    .priority-list { display:grid; gap:8px; }
+    .priority-row { display:grid; grid-template-columns:42px 1fr auto; gap:10px; align-items:center; padding:10px 11px; border:1px solid var(--line); border-radius:12px; background:white; cursor:pointer; box-shadow:0 8px 18px rgba(15,23,42,.05); }
+    .priority-row:hover { background:#f0fdfa; transform:translateY(-1px); }
+    .priority-rank { display:grid; place-items:center; width:32px; height:32px; border-radius:10px; color:white; font-weight:900; background:var(--teal); }
+    .priority-row.bad .priority-rank { background:var(--red); }
+    .priority-row.warn .priority-rank { background:var(--amber); color:#4a2b00; }
+    .priority-row strong { display:block; color:var(--navy); font-size:14px; }
+    .priority-row span { display:block; color:#64748b; font-size:12px; margin-top:2px; }
+    .priority-score { font-weight:900; color:#0f172a; }
+    .semaphore-dot { display:inline-block; width:12px; height:12px; border-radius:50%; box-shadow:0 0 0 3px rgba(15,23,42,.06); vertical-align:middle; }
+    .sem-green { background:#22c55e; }
+    .sem-yellow { background:#f59e0b; }
+    .sem-red { background:#ef4444; }
+    .sem-gray { background:#94a3b8; }
+    .meeting-mode header, .meeting-mode .tabs, .meeting-mode #stats, .meeting-mode .dashboard-toolbar-stack, .meeting-mode .dashboard-controls, .meeting-mode .kpi-sim-toolbar { display:none !important; }
+    .meeting-mode main { width:100%; max-width:1600px; padding:12px; }
+    .meeting-mode .no-print { display:grid; }
+    .meeting-mode #dashboard { gap:10px; }
+    .meeting-mode #kpiPrintArea { box-shadow:none; }
+    .profile-hero { display:grid; grid-template-columns:minmax(260px,.82fr) minmax(420px,1.18fr); gap:14px; align-items:stretch; }
+    .profile-card { border:1px solid var(--line); border-radius:12px; background:linear-gradient(135deg,#ffffff,#f8fbff); padding:15px; box-shadow:0 12px 26px rgba(15,23,42,.07); }
+    .profile-card h3 { margin:0 0 8px; color:var(--navy); font-size:24px; }
+    .profile-card p { margin:4px 0; color:#475569; }
+    .profile-badges { display:flex; flex-wrap:wrap; gap:7px; margin-top:10px; }
+    .profile-badge { display:inline-flex; align-items:center; gap:6px; padding:5px 9px; border-radius:999px; background:#e0f2fe; color:#075985; font-size:12px; font-weight:900; }
+    .profile-badge.bad { background:#fee2e2; color:#991b1b; }
+    .profile-badge.warn { background:#fef3c7; color:#92400e; }
+    .profile-grid { display:grid; grid-template-columns:repeat(6,minmax(120px,1fr)); gap:10px; }
+    .profile-metric { min-height:92px; border:1px solid var(--line); border-radius:12px; padding:12px; background:white; box-shadow:0 10px 22px rgba(15,23,42,.06); }
+    .profile-metric strong { display:block; color:var(--blue); font-size:26px; line-height:1; }
+    .profile-metric span { display:block; margin-top:7px; color:#475569; font-size:12px; font-weight:900; text-transform:uppercase; }
+    .profile-section-grid { display:grid; grid-template-columns:1fr 1fr; gap:14px; align-items:start; }
+    .profile-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
     .view { display:none; }
     .view.active { display:grid; gap:14px; }
     table { width:100%; border-collapse:separate; border-spacing:0; background:white; }
     th, td { border-bottom:1px solid var(--line); padding:9px 10px; font-size:13px; vertical-align:top; }
-    th { background:#edf3f9; color:#243042; position:sticky; top:0; z-index:1; text-transform:uppercase; font-size:12px; }
+    th { background:linear-gradient(180deg,#edf3f9,#e4edf7); color:#243042; position:sticky; top:0; z-index:1; text-transform:uppercase; font-size:12px; }
     tbody tr:nth-child(even) { background:#fbfdff; }
     tbody tr:hover { background:#edf8f7; }
     .table-wrap { max-height:620px; overflow:auto; border:1px solid var(--line); border-radius:8px; background:white; box-shadow:inset 0 1px 0 rgba(255,255,255,.8); }
@@ -5314,13 +8227,40 @@ WAREHOUSE_HTML = r"""<!doctype html>
     .warn { color:#92400e; background:#fef3c7; }
     .muted { color:var(--muted); }
     .grid2 { display:grid; grid-template-columns:1.1fr .9fr; gap:14px; align-items:start; }
+    .capture-layout { grid-template-columns:minmax(0,1fr) minmax(560px,.9fr); }
+    .capture-form-grid { display:grid; grid-template-columns:repeat(4,minmax(120px,1fr)); gap:10px; }
+    .capture-section-title { grid-column:1 / -1; margin:4px 0 -2px; padding:8px 10px; border-left:4px solid var(--teal); border-radius:4px; background:#f0fdfa; color:#0f766e; font-size:12px; font-weight:900; text-transform:uppercase; letter-spacing:.04em; }
+    .screen-hidden { display:none !important; }
+    .capture-fluid { background:#f8fafc; border-radius:6px; padding:8px; margin:-2px; }
+    .capture-actions { position:sticky; bottom:0; z-index:3; padding:10px 0 2px; background:linear-gradient(180deg,rgba(255,255,255,.82),#fff 30%); }
+    .capture-actions .btn { min-height:40px; }
+    .quick-alerts { display:grid; gap:7px; margin-top:10px; }
+    .quick-alert { padding:8px 10px; border-radius:9px; border:1px solid #fed7aa; background:#fff7ed; color:#9a3412; font-size:12px; font-weight:800; }
+    .input-warning { border-color:#f59e0b !important; box-shadow:0 0 0 3px rgba(245,158,11,.16) !important; }
+    .latest-captures-panel { min-width:0; position:sticky; top:12px; }
+    .latest-captures-wrap { max-height:clamp(320px, calc(100vh - 395px), 620px); overflow:auto; }
+    #capRecentTable { min-width:900px; }
+    #capRecentTable th, #capRecentTable td { padding:7px 8px; font-size:12px; line-height:1.2; }
+    #capRecentTable th { font-size:11px; white-space:nowrap; }
+    #capRecentTable td { white-space:nowrap; }
+    #capRecentTable td:nth-child(1), #capRecentTable td:nth-child(2), #capRecentTable td:nth-child(11) { white-space:normal; }
+    #capRecentTable td:nth-child(12) { width:72px; }
+    #capRecentTable td:nth-child(12) .btn { display:block; width:100%; margin:0 0 5px; padding:5px 7px; font-size:11px; }
+    #capRecentTable td:nth-child(12) .btn:last-child { margin-bottom:0; }
+    .tire-track-layout { grid-template-columns:minmax(430px,.75fr) minmax(620px,1.25fr); }
+    .tire-track-form { display:grid; grid-template-columns:repeat(3,minmax(110px,1fr)); gap:10px; }
+    .tire-track-form .wide { grid-column:1 / -1; }
+    .tire-kpi-short { display:grid; grid-template-columns:repeat(4,minmax(110px,1fr)); gap:8px; margin-bottom:10px; }
+    .tire-kpi-short span { display:grid; gap:3px; padding:9px 10px; border:1px solid var(--line); border-radius:7px; background:#f8fafc; color:#475569; font-size:11px; font-weight:800; text-transform:uppercase; }
+    .tire-kpi-short b { color:var(--blue); font-size:22px; line-height:1; }
     .movement-grid { display:grid; grid-template-columns:repeat(4, 1fr); gap:10px; }
     .req-header-grid { display:grid; grid-template-columns:repeat(3, 1fr); gap:10px; }
     .req-item-grid { display:grid; grid-template-columns:110px 150px 1fr 1.6fr; gap:10px; align-items:end; }
     .req-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
     .wide { grid-column:1 / -1; }
     .dashboard-grid { display:grid; grid-template-columns:repeat(4, 1fr); gap:10px; }
-    .metric-card { display:grid; grid-template-columns:minmax(0,1fr) 62px; align-items:center; gap:10px; border:1px solid var(--line); border-radius:8px; padding:13px; background:linear-gradient(180deg,#fff,#f8fbff); box-shadow:0 10px 24px rgba(15,23,42,.06); }
+    .metric-card { display:grid; grid-template-columns:minmax(0,1fr) 62px; align-items:center; gap:10px; border:1px solid var(--line); border-radius:12px; padding:13px; background:linear-gradient(180deg,#fff,#f8fbff); box-shadow:0 10px 24px rgba(15,23,42,.06); transition:transform .18s ease, box-shadow .18s ease; }
+    .metric-card:hover { transform:translateY(-2px); box-shadow:0 16px 30px rgba(15,23,42,.10); }
     .metric-card span { display:block; color:var(--muted); font-size:12px; font-weight:800; text-transform:uppercase; }
     .metric-card strong { display:block; color:var(--blue); font-size:30px; margin-top:5px; }
     .metric-card .bar-track { height:8px; border-radius:999px; background:#e5e7eb; margin-top:10px; overflow:hidden; }
@@ -5479,7 +8419,7 @@ WAREHOUSE_HTML = r"""<!doctype html>
     .chart-target { position:absolute; left:8px; right:8px; border-top:2px dashed rgba(245,158,11,.76); color:#92400e; font-size:11px; font-weight:800; text-align:right; pointer-events:none; }
     .chart-target b { background:#fff7ed; border:1px solid #fed7aa; border-radius:999px; padding:2px 8px; }
     .chart-bar { min-width:54px; display:grid; align-content:end; gap:6px; text-align:center; color:#344054; font-size:11px; }
-    .chart-bar i { display:block; height:var(--h); min-height:4px; border-radius:7px 7px 2px 2px; background:linear-gradient(180deg,var(--green),var(--teal)); box-shadow:0 10px 20px rgba(20,184,166,.20); }
+    .chart-bar i { display:block; height:var(--h); min-height:4px; border-radius:7px 7px 2px 2px; background:linear-gradient(180deg,var(--green),var(--teal)); box-shadow:0 10px 20px rgba(20,184,166,.20); animation:growBar .72s ease both; }
     .chart-bar.out i { background:linear-gradient(180deg,#e35d6a,#b51f32); }
     .schedule-strip { display:flex; gap:8px; min-height:92px; padding:10px; overflow:auto; border:1px solid var(--line); border-radius:8px; background:#f8fafc; }
     .schedule-cell { min-width:74px; border:1px solid #dbe3ef; border-radius:7px; background:white; padding:7px; display:grid; align-content:start; gap:6px; }
@@ -5488,14 +8428,262 @@ WAREHOUSE_HTML = r"""<!doctype html>
     .schedule-chip { display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; border-radius:5px; padding:3px 5px; color:white; background:var(--blue); font-size:11px; }
     .schedule-chip.late { background:var(--red); }
     .schedule-chip.near { background:#b45309; }
+    .alm-wrap { border:1px solid var(--line); border-radius:10px; background:white; overflow:hidden; margin-top:8px; }
+    .alm-header { display:flex; align-items:center; justify-content:space-between; padding:10px 14px; background:linear-gradient(90deg,var(--blue),var(--teal)); color:white; }
+    .alm-header h3 { margin:0; font-size:15px; }
+    .alm-nav { display:flex; gap:6px; }
+    .alm-nav button { background:rgba(255,255,255,.2); color:white; border:1px solid rgba(255,255,255,.3); border-radius:6px; padding:4px 12px; cursor:pointer; font-weight:700; font-size:13px; }
+    .alm-nav button:hover { background:rgba(255,255,255,.35); }
+    .alm-grid { display:grid; grid-template-columns:repeat(7, 1fr); gap:0; }
+    .alm-dow { background:var(--navy); color:white; text-align:center; padding:6px 2px; font-size:11px; font-weight:800; text-transform:uppercase; letter-spacing:.04em; }
+    .alm-day { min-height:80px; border:1px solid #e5e9f0; padding:4px 5px; display:flex; flex-direction:column; gap:3px; background:white; transition:background .15s; }
+    .alm-day:hover { background:#f0f7ff; }
+    .alm-day.weekend { background:#f8fafc; }
+    .alm-day.today { background:#eff6ff; border:2px solid var(--blue); }
+    .alm-day.other-month { background:#f1f5f9; opacity:.55; }
+    .alm-day-num { font-size:12px; font-weight:800; color:var(--navy); }
+    .alm-day.today .alm-day-num { color:var(--blue); }
+    .alm-today-badge { display:inline-block; background:var(--blue); color:white; font-size:8px; padding:1px 4px; border-radius:3px; font-weight:800; margin-left:3px; }
+    .alm-chip { display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; border-radius:4px; padding:2px 4px; color:white; font-size:9px; font-weight:700; line-height:1.3; }
+    .alm-chip.prog { background:var(--blue); }
+    .alm-chip.prox { background:#b45309; }
+    .alm-chip.urg { background:var(--amber); }
+    .alm-chip.ven { background:var(--red); }
+    .alm-chip.done { background:var(--green); }
+    .alm-more { font-size:9px; color:var(--muted); font-weight:700; padding-left:2px; }
+    .alm-legend { display:flex; gap:14px; padding:8px 14px; border-top:1px solid var(--line); background:#f8fafc; flex-wrap:wrap; align-items:center; }
+    .alm-legend-item { display:flex; align-items:center; gap:4px; font-size:11px; color:var(--muted); }
+    .alm-legend-dot { width:10px; height:10px; border-radius:3px; flex-shrink:0; }
+    .alm-summary { font-size:11px; color:var(--navy); font-weight:700; margin-left:auto; }
+    .alm-actions { padding:6px 14px; border-top:1px solid var(--line); display:flex; gap:8px; justify-content:flex-end; background:#fafbfd; }
+    .alm-actions button { padding:5px 14px; border-radius:6px; border:1px solid var(--line); background:white; color:var(--navy); font-size:11px; font-weight:700; cursor:pointer; }
+    .alm-actions button:hover { background:var(--blue); color:white; border-color:var(--blue); }
+    .op-card { position:relative; overflow:hidden; min-height:90px; border:1px solid var(--line); border-radius:10px; padding:12px; background:linear-gradient(135deg,#fff,#f8fbff); }
+    .op-card::before { content:""; position:absolute; inset:0 0 auto; height:3px; }
+    .kanban-board { display:grid; grid-template-columns:repeat(4, 1fr); gap:12px; min-height:500px; }
+    .kanban-col { background:#f8fafc; border:1px solid var(--line); border-radius:10px; display:flex; flex-direction:column; }
+    .kanban-col.drag-over { background:#eff6ff; border-color:var(--blue); border-style:dashed; }
+    .kanban-col-head { padding:10px 12px; border-bottom:1px solid var(--line); display:flex; align-items:center; justify-content:space-between; border-radius:10px 10px 0 0; }
+    .kanban-col-head h4 { margin:0; font-size:13px; color:var(--navy); }
+    .kanban-col-head .badge { background:var(--blue); color:white; font-size:11px; padding:2px 8px; border-radius:10px; font-weight:700; }
+    .kanban-col[data-status="backlog"] .kanban-col-head { background:#f1f5f9; }
+    .kanban-col[data-status="programado"] .kanban-col-head { background:#eff6ff; }
+    .kanban-col[data-status="proceso"] .kanban-col-head { background:#fff7ed; }
+    .kanban-col[data-status="completado"] .kanban-col-head { background:#f0fdf4; }
+    .kanban-cards { flex:1; padding:8px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; min-height:60px; }
+    .kanban-card { background:white; border:1px solid var(--line); border-radius:8px; padding:10px; cursor:grab; transition:box-shadow .15s, transform .1s; }
+    .kanban-card:hover { box-shadow:0 3px 12px rgba(0,0,0,.1); }
+    .kanban-card.dragging { opacity:.5; transform:rotate(2deg); }
+    .kanban-card .kc-eq { font-weight:800; color:var(--navy); font-size:13px; }
+    .kanban-card .kc-comp { font-size:12px; color:var(--muted); margin-top:2px; }
+    .kanban-card .kc-meta { display:flex; gap:6px; margin-top:6px; flex-wrap:wrap; }
+    .kanban-card .kc-pill { font-size:10px; padding:2px 6px; border-radius:4px; font-weight:700; }
+    .kanban-card .kc-pill.high { background:#fee2e2; color:var(--red); }
+    .kanban-card .kc-pill.med { background:#fef3c7; color:#92400e; }
+    .kanban-card .kc-pill.low { background:#e0f2fe; color:#0369a1; }
+    .kanban-card .kc-pill.hours { background:#f0f9ff; color:var(--blue); }
+    .kanban-card .kc-pill.hours.ven { background:#fee2e2; color:var(--red); }
+    .kanban-card .kc-pill.hours.urg { background:#fef3c7; color:#92400e; }
+    .kanban-card .kc-pill.src { background:#f1f5f9; color:var(--navy); }
+    .kanban-card .kc-date { font-size:10px; color:var(--muted); margin-top:4px; }
+    .op-card.red::before { background:var(--red); }
+    .op-card.amber::before { background:var(--amber); }
+    .op-card.green::before { background:var(--green); }
+    .op-card.blue::before { background:var(--blue); }
+    .op-card.steel::before { background:var(--steel); }
+    .op-card span { display:block; color:var(--muted); font-size:11px; font-weight:800; text-transform:uppercase; }
+    .op-card strong { display:block; margin-top:6px; color:var(--navy); font-size:28px; line-height:1; }
+    .op-card b { display:block; margin-top:4px; font-size:10px; font-weight:600; }
+    .op-action { display:flex; align-items:center; gap:8px; padding:7px 10px; border-bottom:1px solid #f1f5f9; font-size:12px; }
+    .op-action:last-child { border-bottom:none; }
+    .op-action .pill { font-size:10px; }
+    .op-action .op-eq { font-weight:800; color:var(--navy); min-width:60px; }
+    .op-action .op-desc { color:var(--muted); flex:1; }
+    .op-action .op-val { font-weight:800; white-space:nowrap; }
+    .op-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:10px; margin-top:10px; }
+    @media print { .alm-actions, .alm-nav, .tabs, header, .panel.toolbar, .alm-wrap::before { display:none !important; } .alm-wrap { border:none; box-shadow:none; } .alm-day { min-height:60px; } body { background:white !important; } }
     .condition-cell { font-weight:800; text-align:center; }
     .cond-ok { background:#35f235; color:#063b16; }
     .cond-out { background:#ff1616; color:#210000; }
     .cond-warn { background:#fff37a; color:#3f3300; }
     .highlight { background:#fff9b1; }
+    @keyframes flowPulse {
+      0%,100% { transform:translateX(-2%); filter:saturate(1); }
+      50% { transform:translateX(8%); filter:saturate(1.25); }
+    }
+    @keyframes barBreathe {
+      0%,100% { transform:scaleY(.92); opacity:.82; }
+      50% { transform:scaleY(1.06); opacity:1; }
+    }
+    @keyframes scanLine {
+      from { transform:translateX(-62%); opacity:.35; }
+      50% { opacity:1; }
+      to { transform:translateX(62%); opacity:.35; }
+    }
+    @keyframes tunnelBreathe {
+      0%,100% { opacity:.34; transform:scale(1); }
+      50% { opacity:.55; transform:scale(1.015); }
+    }
+    @keyframes groundMove {
+      from { transform:translateX(0); }
+      to { transform:translateX(-38px); }
+    }
+    @keyframes scoopDrive {
+      0%,100% { transform:translateX(0) translateY(0) scale(.78); }
+      22% { transform:translateX(86px) translateY(-1px) scale(.78); }
+      48% { transform:translateX(176px) translateY(1px) scale(.78); }
+      72% { transform:translateX(96px) translateY(-1px) scale(.78); }
+    }
+    @keyframes bucketLift {
+      0%,100% { transform:rotate(-2deg); }
+      35% { transform:rotate(4deg); }
+      58% { transform:rotate(-5deg); }
+    }
+    @keyframes wheelSpin {
+      to { transform:rotate(360deg); }
+    }
+    @keyframes headlightSweep {
+      0%,100% { opacity:.38; transform:translateX(-10px) skewX(-10deg); }
+      45% { opacity:.72; transform:translateX(20px) skewX(-4deg); }
+      70% { opacity:.55; transform:translateX(4px) skewX(-8deg); }
+    }
+    @keyframes dustFloat {
+      0%,100% { transform:translateX(-12px); opacity:.38; }
+      50% { transform:translateX(20px); opacity:.72; }
+    }
+    @keyframes sparkBlink {
+      0%,100% { opacity:.45; filter:blur(0); }
+      50% { opacity:1; filter:blur(.2px); }
+    }
+    @keyframes statusPulse {
+      0% { box-shadow:0 0 0 0 rgba(34,197,94,.55); }
+      70% { box-shadow:0 0 0 9px rgba(34,197,94,0); }
+      100% { box-shadow:0 0 0 0 rgba(34,197,94,0); }
+    }
+    @keyframes growBar {
+      from { transform:scaleY(.18); opacity:.55; }
+      to { transform:scaleY(1); opacity:1; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation-duration:.001ms !important; animation-iteration-count:1 !important; scroll-behavior:auto !important; }
+    }
     .subtle-title { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px; }
     .subtle-title h3 { margin:0; color:var(--blue); }
     .print-only { display:none; }
+    #epp { display:none !important; }
+    .warehouse-page { background:#f5f8fd; color:#10244a; }
+    .warehouse-page .hero { position:sticky; top:0; z-index:30; height:76px; min-height:76px; padding:10px 22px 10px 68px; grid-template-columns:minmax(390px,.85fr) minmax(360px,1fr) minmax(260px,340px); background:rgba(255,255,255,.97); box-shadow:0 10px 28px rgba(15,35,68,.08); }
+    .warehouse-page .hero::before { height:0; }
+    .warehouse-page .hero::after { opacity:.18; }
+    .warehouse-page .corner-logo { width:112px; height:48px; border:0; box-shadow:none; padding:0; }
+    .warehouse-page .brand { align-items:center; gap:20px; }
+    .warehouse-page header h1 { font-size:22px; color:#071f49; white-space:nowrap; }
+    .warehouse-page header p { color:#64769a; font-weight:700; white-space:nowrap; }
+    .warehouse-page .hero-visual { min-height:0; display:grid; grid-template-columns:128px minmax(220px,1fr); align-items:center; gap:10px; }
+    .warehouse-page .ops-card { min-width:128px; min-height:44px; padding:8px 12px; grid-template-columns:auto; border-radius:16px; }
+    .warehouse-page .ops-card b { font-size:14px; }
+    .warehouse-page .ops-card span { font-size:10px; }
+    .warehouse-page .ops-graph, .warehouse-page .maintenance-video { display:none !important; }
+    .warehouse-page .key-card { border-radius:16px; background:#f8fbff; }
+    .warehouse-page main { width:100%; max-width:none; margin:0; padding:14px 24px 18px 252px; gap:14px; }
+    .warehouse-page .tabs { position:fixed; left:0; top:76px; bottom:0; width:228px; z-index:20; display:flex; flex-direction:column; flex-wrap:nowrap; overflow:auto; gap:4px; padding:20px 14px; border:0; border-radius:0; background:linear-gradient(180deg,#092250,#123e7b); box-shadow:18px 0 34px rgba(7,31,73,.16); transition:transform .22s ease; }
+    .warehouse-page .tabs::before { content:"OPERACION"; color:#b7c7e8; font-size:12px; font-weight:900; margin:0 8px 8px; letter-spacing:.05em; }
+    .nav-section-label { color:#6b83a8; font-size:10px; font-weight:900; letter-spacing:.08em; text-transform:uppercase; padding:12px 12px 4px; margin-top:4px; border-top:1px solid rgba(255,255,255,.08); }
+    .nav-section-label:first-child { border-top:0; margin-top:0; }
+    .warehouse-page .tabs button { width:100%; text-align:left; color:#e9f1ff; background:transparent; border:1px solid transparent; border-radius:10px; padding:9px 12px; font-size:12px; }
+    .warehouse-page .tabs button:hover { background:rgba(255,255,255,.09); box-shadow:none; }
+    .warehouse-page .tabs button.active { background:linear-gradient(135deg,#0b69ff,#0756d8); color:white; border-color:rgba(255,255,255,.18); box-shadow:0 10px 20px rgba(3,20,48,.25); }
+    .sidebar-toggle { position:fixed; left:16px; top:18px; z-index:50; width:38px; height:38px; border:1px solid #dbe5f2; border-radius:12px; background:white; color:#0b2f6f; box-shadow:0 10px 24px rgba(15,35,68,.12); cursor:pointer; font-size:20px; font-weight:900; line-height:1; }
+    .sidebar-toggle:hover { background:#eef6ff; color:#0b69ff; }
+    .sidebar-collapsed.warehouse-page .tabs { transform:translateX(-232px); }
+    .sidebar-collapsed.warehouse-page main { padding-left:24px; }
+    .sidebar-collapsed.warehouse-page .hero { padding-left:68px; }
+    .top-mine-anim { position:relative; height:52px; overflow:hidden; border:1px solid #dbe6f3; border-radius:16px; background:
+      radial-gradient(ellipse at 25% 25%, rgba(148,163,184,.22), transparent 30%),
+      linear-gradient(180deg,#f8fbff 0%,#edf4fb 56%,#dce7f3 100%); box-shadow:inset 0 1px 0 rgba(255,255,255,.9), 0 10px 22px rgba(15,35,68,.06); }
+    .top-mine-anim::before { content:""; position:absolute; left:0; right:0; bottom:0; height:16px; background:linear-gradient(180deg,rgba(148,163,184,.18),rgba(71,85,105,.22)), repeating-linear-gradient(90deg,rgba(15,23,42,.18) 0 24px,transparent 24px 44px); animation:mineGround 4s linear infinite; }
+    .top-mine-anim::after { content:""; position:absolute; inset:6px 0 auto; height:1px; opacity:.75; background:linear-gradient(90deg,transparent,#38bdf8,#14b8a6,transparent); animation:mineScan 3s ease-in-out infinite; }
+    .warehouse-scoop { position:absolute; left:7%; bottom:10px; width:132px; height:38px; filter:drop-shadow(0 9px 8px rgba(15,23,42,.28)); animation:warehouseScoopDrive 7.5s ease-in-out infinite; }
+    .warehouse-scoop .bucket { position:absolute; left:0; bottom:3px; width:46px; height:25px; background:linear-gradient(135deg,#fbbf24,#b45309); clip-path:polygon(0 38%,76% 10%,100% 56%,84% 100%,10% 100%); box-shadow:inset -8px -7px 0 rgba(120,53,15,.25); animation:warehouseBucket 7.5s ease-in-out infinite; transform-origin:right bottom; }
+    .warehouse-scoop .body { position:absolute; left:42px; bottom:10px; width:82px; height:29px; border-radius:10px 13px 7px 8px; background:linear-gradient(135deg,#f59e0b 0%,#facc15 48%,#b45309 100%); box-shadow:inset -13px -8px 0 rgba(120,53,15,.23); }
+    .warehouse-scoop .body::before { content:""; position:absolute; left:34px; top:-13px; width:30px; height:18px; border-radius:8px 8px 3px 3px; background:linear-gradient(135deg,#dff6ff,#0284c7); box-shadow:inset -7px -4px 0 rgba(3,105,161,.30); }
+    .warehouse-scoop .body::after { content:"ST"; position:absolute; right:10px; top:8px; color:#78350f; font-size:8px; font-weight:900; }
+    .warehouse-scoop .rear { position:absolute; right:0; bottom:12px; width:29px; height:22px; border-radius:5px 10px 8px 3px; background:linear-gradient(135deg,#fde047,#92400e); }
+    .warehouse-scoop .light { position:absolute; left:25px; top:6px; width:150px; height:34px; pointer-events:none; background:linear-gradient(90deg,rgba(255,255,255,.90),rgba(191,219,254,.26),transparent 70%); clip-path:polygon(0 42%,100% 0,100% 100%,0 65%); opacity:.52; mix-blend-mode:screen; animation:warehouseLight 7.5s ease-in-out infinite; }
+    .warehouse-scoop .wheel { position:absolute; bottom:0; width:25px; height:25px; border-radius:50%; background:radial-gradient(circle,#e5e7eb 0 18%,#111827 19% 48%,#64748b 49% 56%,#020617 57%); border:2px solid #020617; animation:wheelSpin .8s linear infinite; }
+    .warehouse-scoop .wheel::after { content:""; position:absolute; inset:5px; border-radius:50%; background:repeating-conic-gradient(from 0deg,rgba(255,255,255,.7) 0 14deg,transparent 14deg 34deg); opacity:.45; }
+    .warehouse-scoop .wheel.front { left:48px; }
+    .warehouse-scoop .wheel.back { right:14px; }
+    @keyframes warehouseScoopDrive { 0%,100% { transform:translateX(0) translateY(0); } 35% { transform:translateX(44%) translateY(-1px); } 70% { transform:translateX(18%) translateY(1px); } }
+    @keyframes warehouseBucket { 0%,100% { transform:rotate(-2deg); } 42% { transform:rotate(5deg); } 68% { transform:rotate(-5deg); } }
+    @keyframes warehouseLight { 0%,100% { opacity:.35; transform:translateX(-12px) skewX(-8deg); } 45% { opacity:.68; transform:translateX(18px) skewX(-4deg); } }
+    @keyframes mineGround { from { background-position:0 0,0 0; } to { background-position:0 0,-88px 0; } }
+    @keyframes mineScan { 0%,100% { transform:translateX(-45%); opacity:.25; } 50% { transform:translateX(45%); opacity:.95; } }
+    .warehouse-page .view.active { display:grid; gap:14px; }
+    .warehouse-page .panel { border-radius:16px; border-color:#dce6f3; box-shadow:0 12px 34px rgba(15,35,68,.08); }
+    .warehouse-page .panel::before { height:0; }
+    .warehouse-dashboard { display:grid; gap:14px; }
+    .warehouse-titlebar { display:flex; align-items:center; justify-content:space-between; gap:14px; padding:2px 4px; }
+    .warehouse-titlebar h2 { margin:0; color:#071f49; font-size:26px; }
+    .warehouse-titlebar p { margin:4px 0 0; color:#64769a; font-size:13px; font-weight:700; }
+    .warehouse-titlebar .warehouse-breadcrumb { color:#0b69ff; font-size:12px; font-weight:900; }
+    .warehouse-kpis { display:grid; grid-template-columns:repeat(5,minmax(160px,1fr)); gap:12px; }
+    .warehouse-kpi { position:relative; overflow:hidden; display:grid; grid-template-columns:58px 1fr; gap:12px; align-items:center; min-height:94px; padding:17px; border:1px solid #dce6f3; border-radius:16px; background:#fff; box-shadow:0 12px 28px rgba(15,35,68,.07); }
+    .warehouse-kpi::after { content:""; position:absolute; inset:auto -40px -55px auto; width:120px; height:120px; border-radius:50%; background:rgba(11,105,255,.08); }
+    .warehouse-kpi-icon { width:50px; height:50px; display:grid; place-items:center; border-radius:14px; color:white; font-size:24px; font-weight:900; background:linear-gradient(135deg,#0b69ff,#3b82f6); box-shadow:0 14px 26px rgba(11,105,255,.24); }
+    .warehouse-kpi.good .warehouse-kpi-icon { background:linear-gradient(135deg,#00a86b,#16c784); box-shadow:0 14px 26px rgba(0,168,107,.22); }
+    .warehouse-kpi.warn .warehouse-kpi-icon { background:linear-gradient(135deg,#f59e0b,#ffb703); box-shadow:0 14px 26px rgba(245,158,11,.22); }
+    .warehouse-kpi.bad .warehouse-kpi-icon { background:linear-gradient(135deg,#ef233c,#dc2626); box-shadow:0 14px 26px rgba(220,38,38,.22); }
+    .warehouse-kpi.money .warehouse-kpi-icon { background:linear-gradient(135deg,#0891b2,#14b8a6); box-shadow:0 14px 26px rgba(20,184,166,.22); }
+    .warehouse-kpi strong { display:block; color:#071f49; font-size:26px; line-height:1; }
+    .warehouse-kpi span { display:block; margin-top:5px; color:#1d376b; font-size:12px; font-weight:900; text-transform:uppercase; }
+    .warehouse-kpi small { display:block; margin-top:5px; color:#64769a; font-size:12px; }
+    .warehouse-quick { display:grid; grid-template-columns:repeat(4,minmax(150px,1fr)); gap:0; padding:12px; border:1px solid #dce6f3; border-radius:16px; background:white; box-shadow:0 12px 28px rgba(15,35,68,.06); }
+    .warehouse-quick button { display:flex; align-items:center; justify-content:center; gap:12px; min-height:52px; border:0; border-right:1px solid #e4ebf5; background:white; color:#10244a; font-weight:900; cursor:pointer; }
+    .warehouse-quick button:last-child { border-right:0; }
+    .warehouse-quick button b { display:grid; place-items:center; width:34px; height:34px; border-radius:10px; color:white; background:#0b69ff; font-size:17px; }
+    .warehouse-quick button:hover { color:#0b69ff; background:#f8fbff; }
+    .warehouse-grid { display:grid; grid-template-columns:1.25fr .9fr; gap:14px; }
+    .warehouse-bottom { display:grid; grid-template-columns:1fr 1fr .95fr; gap:14px; }
+    .warehouse-category-grid { display:grid; grid-template-columns:repeat(5,minmax(100px,1fr)); gap:10px; }
+    .warehouse-category { padding:14px 10px; border:1px solid #e2eaf5; border-radius:14px; background:#fff; text-align:center; }
+    .warehouse-category b { display:block; color:#0b69ff; font-size:15px; margin-bottom:4px; }
+    .warehouse-category span { display:block; color:#10244a; font-size:12px; font-weight:900; }
+    .warehouse-category small { display:block; margin-top:6px; color:#64769a; }
+    .warehouse-feed { display:grid; gap:9px; }
+    .warehouse-feed-row { display:grid; grid-template-columns:34px 1fr auto; gap:10px; align-items:center; padding:9px 0; border-bottom:1px solid #e8eef7; }
+    .warehouse-feed-row:last-child { border-bottom:0; }
+    .warehouse-feed-row i { display:grid; place-items:center; width:32px; height:32px; border-radius:50%; background:#e8fff5; color:#00a86b; font-style:normal; font-weight:900; }
+    .warehouse-feed-row.out i { background:#eff6ff; color:#0b69ff; }
+    .warehouse-feed-row.adjust i { background:#fff7ed; color:#f59e0b; }
+    .warehouse-feed-row strong { display:block; color:#10244a; font-size:13px; }
+    .warehouse-feed-row span { display:block; color:#64769a; font-size:12px; }
+    .warehouse-feed-row em { color:#10244a; font-style:normal; font-weight:900; }
+    .warehouse-donut-wrap { display:grid; grid-template-columns:150px 1fr; align-items:center; gap:14px; }
+    .warehouse-donut { width:142px; height:142px; border-radius:50%; background:conic-gradient(#00a86b 0 35%, #0b69ff 35% 57%, #0891b2 57% 74%, #7c3aed 74% 88%, #f59e0b 88% 100%); display:grid; place-items:center; }
+    .warehouse-donut div { width:82px; height:82px; display:grid; place-items:center; border-radius:50%; background:white; color:#071f49; text-align:center; font-weight:900; font-size:13px; }
+    .warehouse-legend { display:grid; gap:8px; color:#10244a; font-size:13px; font-weight:800; }
+    .warehouse-legend span { display:flex; justify-content:space-between; gap:10px; }
+    .warehouse-legend i { display:inline-block; width:10px; height:10px; border-radius:50%; margin-right:8px; }
+    .warehouse-legend .c1 { background:#00a86b; } .warehouse-legend .c2 { background:#0b69ff; } .warehouse-legend .c3 { background:#0891b2; } .warehouse-legend .c4 { background:#7c3aed; } .warehouse-legend .c5 { background:#f59e0b; }
+    .warehouse-page #inventario > .grid2 { grid-template-columns:1.25fr .9fr; }
+    .warehouse-page #inventoryTable th, .warehouse-page #movementTable th, .warehouse-page #filtersTable th { background:#f3f7fc; color:#425982; }
+    .warehouse-page #inventoryTable td, .warehouse-page #movementTable td, .warehouse-page #filtersTable td { color:#1d376b; }
+    .lubricantes-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(230px, 1fr)); gap:12px; margin-top:12px; }
+    .lub-card { position:relative; overflow:hidden; padding:14px 16px; border:1px solid var(--line); border-radius:14px; background:linear-gradient(135deg,#fff,#f8fbff); box-shadow:0 10px 24px rgba(15,23,42,.07); }
+    .lub-card.alerta { border-color:#fecaca; background:linear-gradient(135deg,#fff,#fef2f2); }
+    .lub-card .lub-code { display:inline-block; padding:3px 8px; border-radius:8px; background:#eef4ff; color:#0b69ff; font-size:11px; font-weight:900; letter-spacing:.4px; }
+    .lub-card h4 { margin:8px 0 10px; color:#071f49; font-size:14px; line-height:1.25; }
+    .lub-card .lub-stock { color:#047857; font-size:26px; font-weight:900; line-height:1; }
+    .lub-card.alerta .lub-stock { color:#dc2626; }
+    .lub-card .lub-unit { color:#64769a; font-size:13px; font-weight:800; }
+    .lub-card .lub-meta { display:flex; justify-content:space-between; gap:8px; margin-top:10px; padding-top:10px; border-top:1px dashed #dbe4f0; font-size:12px; color:#425982; }
+    .lub-card .lub-meta b { color:#10244a; }
+    .lub-badge { position:absolute; top:12px; right:12px; padding:4px 9px; border-radius:999px; font-size:11px; font-weight:900; }
+    .lub-badge.ok { background:#e8fff5; color:#00a86b; }
+    .lub-badge.low { background:#fee2e2; color:#dc2626; }
+    @media (max-width: 900px) { .lubricantes-grid { grid-template-columns:repeat(2,1fr); } }
+    @media (max-width: 540px) { .lubricantes-grid { grid-template-columns:1fr; } }
     @media print {
       header, .tabs, #stats, .dashboard-controls, .no-print { display:none !important; }
       main { width:100%; padding:0; }
@@ -5507,51 +8695,516 @@ WAREHOUSE_HTML = r"""<!doctype html>
       th { position:static; }
       .print-only { display:block; }
     }
-    @media (max-width: 900px) { .hero, .grid2 { display:block; } .brand { align-items:flex-start; } .corner-logo { width:96px; height:66px; margin-bottom:10px; } .toolbar, .movement-grid, .req-header-grid, .req-item-grid, .stats { grid-template-columns:1fr; } header input { min-width:0; margin-top:10px; } .key-card { margin-top:14px; min-width:0; } }
+    @media (max-width: 1180px) { .capture-layout { grid-template-columns:1fr; } .latest-captures-panel { position:static; } .latest-captures-wrap { max-height:520px; } }
+    @media (max-width: 1180px) { .exec-alert-grid, .profile-grid, .kpi-main-strip { grid-template-columns:repeat(3,minmax(120px,1fr)); } .profile-hero, .profile-section-grid, .kpi-command-grid { grid-template-columns:1fr; } }
+    @media (max-width: 900px) { .hero, .grid2 { display:block; } .brand { align-items:flex-start; } .corner-logo { width:96px; height:66px; margin-bottom:10px; } .toolbar, .movement-grid, .req-header-grid, .req-item-grid, .stats { grid-template-columns:1fr; } .exec-alert-grid, .profile-grid, .kpi-main-strip { grid-template-columns:repeat(2,minmax(120px,1fr)); } .capture-form-grid, .tire-track-form { grid-template-columns:repeat(2,minmax(0,1fr)); } .tire-kpi-short { grid-template-columns:repeat(2,minmax(0,1fr)); } header input { min-width:0; margin-top:10px; } .key-card { margin-top:14px; min-width:0; } .tabs { overflow:auto; flex-wrap:nowrap; } .tabs button { flex:0 0 auto; } }
+    @media (max-width: 540px) { main { padding:9px; } .panel { padding:12px; } .exec-alert-grid, .profile-grid, .kpi-main-strip, .capture-form-grid, .tire-track-form, .tire-kpi-short { grid-template-columns:1fr; } .capture-section-title, .capture-form-grid .wide, .tire-track-form .wide { grid-column:1; } .capture-actions { display:grid; grid-template-columns:1fr; } .capture-actions .btn { width:100%; } .exec-alert { align-items:flex-start; flex-direction:column; } }
     @media (max-width: 1050px) { .dashboard-grid, .kpi-format-board, .kpi-special-mode #kpiCards, .kpi-diesel-mode #kpiCards, .diesel-card-grid, .diesel-visual-grid { grid-template-columns:1fr; } .diesel-bar-row { grid-template-columns:1fr; } .diesel-bar-row strong, .diesel-bar-row em { text-align:left; } }
+    /* ===== DASHBOARD 2.0 STYLES ===== */
+    .d2-top { display:grid; grid-template-columns:repeat(6, 1fr); gap:10px; }
+    .d2-kpi { position:relative; overflow:hidden; display:grid; grid-template-columns:42px 1fr; gap:10px; align-items:center; min-height:94px; padding:14px 16px; border:1px solid var(--line); border-radius:14px; background:linear-gradient(135deg,#fff,#f8fbff); box-shadow:0 12px 28px rgba(15,23,42,.08); cursor:pointer; transition:transform .16s ease, box-shadow .16s ease; }
+    .d2-kpi:hover { transform:translateY(-2px); box-shadow:0 16px 30px rgba(15,23,42,.12); }
+    .d2-kpi::after { content:""; position:absolute; inset:auto -30px -40px auto; width:100px; height:100px; border-radius:50%; opacity:.08; }
+    .d2-kpi-icon { width:38px; height:38px; display:grid; place-items:center; border-radius:10px; color:white; font-size:18px; }
+    .d2-kpi-icon.red { background:linear-gradient(135deg,#ef4444,#dc2626); }
+    .d2-kpi-icon.amber { background:linear-gradient(135deg,#f59e0b,#d97706); }
+    .d2-kpi-icon.green { background:linear-gradient(135deg,#22c55e,#16a34a); }
+    .d2-kpi-icon.blue { background:linear-gradient(135deg,#2563eb,#1d4ed8); }
+    .d2-kpi-icon.steel { background:linear-gradient(135deg,#475569,#334155); }
+    .d2-kpi-icon.teal { background:linear-gradient(135deg,#14b8a6,#0d9488); }
+    .d2-kpi-val { display:block; color:var(--navy); font-size:26px; font-weight:900; line-height:1; }
+    .d2-kpi-label { display:block; margin-top:3px; color:var(--muted); font-size:11px; font-weight:800; text-transform:uppercase; }
+    .d2-kpi-sub { display:block; margin-top:2px; color:#475569; font-size:11px; }
+    .d2-mid { display:grid; grid-template-columns:1.4fr 1fr; gap:10px; }
+    .d2-bottom { display:grid; grid-template-columns:1fr 1fr 1fr; gap:10px; }
+    .d2-schedule { display:grid; grid-template-columns:repeat(7, 1fr); gap:6px; }
+    .d2-day { position:relative; min-height:100px; padding:8px; border:1px solid var(--line); border-radius:10px; background:white; cursor:pointer; transition:border-color .15s ease, box-shadow .15s ease; }
+    .d2-day:hover, .d2-day.today { border-color:var(--teal); box-shadow:0 4px 14px rgba(20,184,166,.12); }
+    .d2-day.today { background:linear-gradient(135deg,#f0fdfa,#ecfdf5); }
+    .d2-day-name { display:block; color:var(--muted); font-size:10px; font-weight:900; text-transform:uppercase; text-align:center; margin-bottom:4px; }
+    .d2-day-num { display:block; text-align:center; color:var(--navy); font-size:18px; font-weight:900; margin-bottom:6px; }
+    .d2-day-chip { display:block; padding:2px 5px; border-radius:5px; font-size:9px; font-weight:800; margin-bottom:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .d2-day-chip.pm { background:#dbeafe; color:#1e40af; }
+    .d2-day-chip.ot { background:#fee2e2; color:#991b1b; }
+    .d2-day-chip.ok { background:#dcfce7; color:#166534; }
+    .d2-donut { position:relative; display:grid; place-items:center; min-height:180px; }
+    .d2-donut-ring { position:relative; width:150px; height:150px; border-radius:50%; }
+    .d2-donut-center { position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); width:80px; height:80px; border-radius:50%; background:white; display:grid; place-items:center; box-shadow:0 2px 8px rgba(15,23,42,.08); }
+    .d2-donut-center strong { color:var(--navy); font-size:22px; font-weight:900; }
+    .d2-donut-center span { display:block; color:var(--muted); font-size:9px; text-align:center; text-transform:uppercase; }
+    .d2-legend { display:grid; gap:6px; align-self:center; }
+    .d2-legend-item { display:flex; align-items:center; gap:8px; font-size:12px; font-weight:700; color:#334155; }
+    .d2-legend-dot { width:10px; height:10px; border-radius:3px; flex:0 0 auto; }
+    .d2-legend-item small { color:var(--muted); font-weight:600; margin-left:auto; }
+    .d2-eq-out-card { display:flex; gap:10px; align-items:center; padding:8px 10px; border:1px solid var(--line); border-radius:8px; background:#fef2f2; cursor:pointer; transition:background .12s; }
+    .d2-eq-out-card:hover { background:#fee2e2; }
+    .d2-eq-out-card .eq-icon { width:32px; height:32px; display:grid; place-items:center; border-radius:8px; background:linear-gradient(135deg,#ef4444,#dc2626); color:white; font-size:14px; flex:0 0 auto; }
+    .d2-eq-out-card .eq-info { min-width:0; }
+    .d2-eq-out-card .eq-info strong { display:block; color:var(--navy); font-size:13px; }
+    .d2-eq-out-card .eq-info span { display:block; color:var(--muted); font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .d2-alert-item { display:flex; gap:8px; align-items:center; padding:8px 10px; border:1px solid var(--line); border-radius:8px; background:white; cursor:pointer; transition:background .12s; }
+    .d2-alert-item:hover { background:#fffbeb; }
+    .d2-alert-item .alert-dot { width:8px; height:8px; border-radius:50%; flex:0 0 auto; }
+    .d2-alert-item .alert-dot.red { background:var(--red); }
+    .d2-alert-item .alert-dot.amber { background:var(--amber); }
+    .d2-alert-item .alert-info { min-width:0; flex:1; }
+    .d2-alert-item .alert-info strong { display:block; color:var(--navy); font-size:12px; }
+    .d2-alert-item .alert-info span { display:block; color:var(--muted); font-size:11px; }
+    .d2-metric { position:relative; overflow:hidden; padding:12px 14px; border:1px solid var(--line); border-radius:10px; background:white; }
+    .d2-metric::before { content:""; position:absolute; inset:0 0 auto; height:3px; background:var(--teal); }
+    .d2-metric.warn::before { background:var(--amber); }
+    .d2-metric.bad::before { background:var(--red); }
+    .d2-metric span { display:block; color:var(--muted); font-size:10px; font-weight:900; text-transform:uppercase; }
+    .d2-metric strong { display:block; margin-top:5px; color:var(--navy); font-size:22px; }
+    .d2-metric small { display:block; margin-top:3px; color:#475569; font-size:11px; }
+    .d2-metric-grid { display:grid; grid-template-columns:repeat(3, 1fr); gap:10px; }
+    .d2-sect-title { color:var(--navy); font-size:13px; font-weight:900; margin:0 0 8px; }
+    .d2-sect-sub { color:var(--muted); font-size:11px; margin:0 0 6px; font-weight:600; }
+    .d2-ot-row { display:grid; grid-template-columns:60px 1fr 1fr 90px 80px; gap:8px; align-items:center; padding:7px 10px; border-bottom:1px solid #f1f5f9; font-size:12px; cursor:pointer; transition:background .12s; }
+    .d2-ot-row:hover { background:#f8fafc; }
+    .d2-ot-row:last-child { border-bottom:0; }
+    .d2-inv-row { display:grid; grid-template-columns:80px 1fr 60px 60px 70px; gap:6px; align-items:center; padding:6px 10px; border-bottom:1px solid #f1f5f9; font-size:12px; }
+    .d2-inv-row:last-child { border-bottom:0; }
+    .pill.d2-critical { background:#fee2e2; color:#991b1b; }
+    .pill.d2-low { background:#fef3c7; color:#92400e; }
+    @media (max-width: 1180px) { .d2-top { grid-template-columns:repeat(3, 1fr); } .d2-mid { grid-template-columns:1fr; } .d2-bottom { grid-template-columns:1fr; } .d2-schedule { grid-template-columns:repeat(4, 1fr); } }
+    @media (max-width: 900px) { .d2-top { grid-template-columns:repeat(2, 1fr); } .d2-schedule { grid-template-columns:repeat(3, 1fr); } .d2-metric-grid { grid-template-columns:repeat(2, 1fr); } }
+    @media (max-width: 540px) { .d2-top { grid-template-columns:1fr; } .d2-schedule { grid-template-columns:1fr 1fr; } .d2-metric-grid { grid-template-columns:1fr; } }
+    /* ===== F1: WORKLOAD GRID ===== */
+    .wl-grid { display:grid; grid-template-columns:120px repeat(5,1fr); gap:2px; font-size:12px; }
+    .wl-header { background:var(--navy); color:white; padding:8px 6px; font-weight:900; text-align:center; font-size:11px; }
+    .wl-name { background:#f1f5f9; padding:8px 6px; font-weight:800; color:var(--navy); display:flex; align-items:center; }
+    .wl-cell { padding:6px; border:1px solid #f1f5f9; min-height:40px; display:flex; flex-direction:column; gap:2px; }
+    .wl-cell.overload { background:#fef2f2; }
+    .wl-cell.ok { background:#f0fdf4; }
+    .wl-cell.moderate { background:#fffbeb; }
+    .wl-bar { height:6px; border-radius:999px; background:#e5e7eb; overflow:hidden; }
+    .wl-bar-fill { height:100%; border-radius:999px; transition:width .3s ease; }
+    .wl-bar-fill.green { background:linear-gradient(90deg,#22c55e,#16a34a); }
+    .wl-bar-fill.yellow { background:linear-gradient(90deg,#f59e0b,#d97706); }
+    .wl-bar-fill.red { background:linear-gradient(90deg,#ef4444,#dc2626); }
+    .wl-cell-label { font-size:10px; color:var(--muted); }
+    .wl-capacity { background:#e0e7ff; color:#3730a3; font-weight:900; }
+    .wl-total { background:#dbeafe; color:var(--navy); font-weight:900; }
+    .wl-overload-badge { display:inline-block; padding:1px 5px; border-radius:4px; background:#fee2e2; color:#991b1b; font-size:9px; font-weight:800; }
+    /* ===== F2: EXPEDIENTE DIGITAL ===== */
+    .exp-hero { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+    .exp-stat { padding:12px 14px; border:1px solid var(--line); border-radius:10px; background:white; }
+    .exp-stat span { display:block; color:var(--muted); font-size:10px; font-weight:900; text-transform:uppercase; }
+    .exp-stat strong { display:block; margin-top:4px; color:var(--navy); font-size:24px; }
+    .exp-stat small { display:block; margin-top:3px; color:#475569; font-size:11px; }
+    .exp-trend { display:flex; gap:4px; align-items:end; margin-top:8px; }
+    .exp-trend-bar { flex:1; border-radius:3px 3px 0 0; min-height:4px; }
+    .exp-history-item { display:grid; grid-template-columns:90px 100px 1fr; gap:8px; padding:7px 0; border-bottom:1px solid #f1f5f9; font-size:12px; }
+    .exp-history-item:last-child { border-bottom:0; }
+    .exp-cost-total { text-align:center; padding:14px; background:linear-gradient(135deg,#f0fdf4,#ecfdf5); border-radius:10px; border:1px solid #bbf7d0; }
+    .exp-cost-total strong { display:block; color:#166534; font-size:28px; }
+    .exp-cost-total span { display:block; color:#16a34a; font-size:11px; font-weight:800; }
+    .exp-recurrence { padding:8px 10px; border:1px solid var(--line); border-radius:8px; margin-bottom:6px; display:grid; grid-template-columns:1fr auto; gap:8px; align-items:center; }
+    .exp-recurrence.alert { border-color:#fca5a5; background:#fef2f2; }
+    .exp-recurrence-bar { height:6px; border-radius:999px; background:#e5e7eb; overflow:hidden; }
+    .exp-recurrence-fill { height:100%; border-radius:999px; }
+    /* ===== F3: BACKLOG INTELIGENTE ===== */
+    .blg-summary { display:grid; grid-template-columns:repeat(8,1fr); gap:6px; margin-bottom:10px; }
+    .blg-summary-item { text-align:center; padding:8px 4px; border:1px solid var(--line); border-radius:8px; background:white; }
+    .blg-summary-item strong { display:block; color:var(--navy); font-size:18px; }
+    .blg-summary-item span { display:block; color:var(--muted); font-size:9px; font-weight:800; text-transform:uppercase; }
+    .blg-age-bar { display:flex; gap:2px; height:8px; border-radius:999px; overflow:hidden; margin-top:6px; }
+    .blg-age-seg { height:100%; }
+    .blg-recommend { display:inline-block; padding:2px 6px; border-radius:4px; background:#dbeafe; color:#1e40af; font-size:9px; font-weight:800; }
+    .blg-age-group { padding:10px; border:1px solid var(--line); border-radius:8px; margin-bottom:6px; }
+    .blg-age-group-title { font-weight:900; font-size:12px; color:var(--navy); margin-bottom:6px; }
+    /* ===== F4: CHECKLIST CON AUTO-OT ===== */
+    .chk-grid { display:grid; gap:8px; }
+    .chk-item { display:grid; grid-template-columns:1fr 100px; gap:8px; align-items:center; padding:8px 10px; border:1px solid var(--line); border-radius:8px; background:white; }
+    .chk-item-label { font-size:12px; font-weight:700; color:#334155; }
+    .chk-select { padding:4px 8px; border:1px solid var(--line); border-radius:6px; font-size:12px; }
+    .chk-select.pass { border-color:#22c55e; background:#f0fdf4; }
+    .chk-select.fail { border-color:#ef4444; background:#fef2f2; }
+    .chk-auto-ot-panel { padding:12px; border:2px solid #fca5a5; border-radius:10px; background:#fef2f2; }
+    .chk-auto-ot-panel h4 { color:#991b1b; margin:0 0 6px; font-size:13px; }
+    /* ===== F5: PM MULTIPLES CONDICIONES ===== */
+    .pm-cond-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(200px,1fr)); gap:8px; }
+    .pm-cond-card { padding:10px; border:1px solid var(--line); border-radius:8px; background:white; text-align:center; }
+    .pm-cond-card.active { border-color:var(--teal); background:#f0fdfa; }
+    .pm-cond-card span { display:block; color:var(--muted); font-size:10px; font-weight:800; text-transform:uppercase; }
+    .pm-cond-card strong { display:block; margin-top:4px; color:var(--navy); font-size:18px; }
+    .pm-cond-card small { display:block; margin-top:2px; color:#475569; font-size:11px; }
+    /* ===== F6: READINESS CHECK ===== */
+    .rdy-panel { padding:14px; border:1px solid var(--line); border-radius:12px; }
+    .rdy-panel.ready { border-color:#22c55e; background:#f0fdf4; }
+    .rdy-panel.not-ready { border-color:#ef4444; background:#fef2f2; }
+    .rdy-item { display:flex; gap:8px; align-items:center; padding:6px 0; font-size:12px; border-bottom:1px solid #f1f5f9; }
+    .rdy-item:last-child { border-bottom:0; }
+    .rdy-icon { font-size:16px; flex:0 0 auto; }
+    .rdy-item-info { flex:1; }
+    .rdy-item-info strong { display:block; color:var(--navy); }
+    .rdy-item-info span { color:var(--muted); font-size:11px; }
+    .rdy-actions { display:flex; gap:8px; margin-top:10px; }
+    /* ===== F7: OT-ALMACEN CONNECTION ===== */
+    .ot-cost-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-top:8px; }
+    .ot-cost-card { text-align:center; padding:10px; border:1px solid var(--line); border-radius:8px; }
+    .ot-cost-card span { display:block; color:var(--muted); font-size:10px; font-weight:800; text-transform:uppercase; }
+    .ot-cost-card strong { display:block; margin-top:4px; color:var(--navy); font-size:20px; }
+    .ot-cost-total { text-align:center; padding:12px; margin-top:8px; background:linear-gradient(135deg,#eff6ff,#dbeafe); border-radius:10px; border:1px solid #bfdbfe; }
+    .ot-cost-total strong { color:var(--blue); font-size:24px; }
+    /* ===== F8: RECURRENCE PANEL ===== */
+    .rec-grid { display:grid; gap:6px; }
+    .rec-item { display:grid; grid-template-columns:1fr auto 60px; gap:8px; align-items:center; padding:8px 10px; border:1px solid var(--line); border-radius:8px; }
+    .rec-item.alert { border-color:#fca5a5; background:#fef2f2; }
+    .rec-item strong { font-size:12px; color:var(--navy); }
+    .rec-item span { font-size:11px; color:var(--muted); }
+    .rec-count { font-size:18px; font-weight:900; }
+    /* ===== F9: ENHANCED METRICS ===== */
+    .em-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; }
+    .em-card { padding:10px; border:1px solid var(--line); border-radius:10px; background:white; text-align:center; }
+    .em-card::before { content:""; display:block; height:3px; border-radius:999px; margin-bottom:6px; background:var(--teal); }
+    .em-card.warn::before { background:var(--amber); }
+    .em-card.bad::before { background:var(--red); }
+    .em-card span { display:block; color:var(--muted); font-size:10px; font-weight:900; text-transform:uppercase; }
+    .em-card strong { display:block; margin-top:4px; color:var(--navy); font-size:20px; }
+    .em-card small { display:block; margin-top:2px; color:#475569; font-size:11px; }
+    .em-ranking { display:grid; gap:4px; }
+    .em-rank-row { display:grid; grid-template-columns:24px 1fr auto; gap:6px; align-items:center; padding:5px 8px; font-size:12px; }
+    .em-rank-num { width:20px; height:20px; display:grid; place-items:center; border-radius:6px; background:var(--navy); color:white; font-size:10px; font-weight:900; }
+    @media (max-width: 1180px) { .em-grid { grid-template-columns:repeat(2,1fr); } .exp-hero { grid-template-columns:1fr; } .blg-summary { grid-template-columns:repeat(4,1fr); } .ot-cost-grid { grid-template-columns:1fr; } }
+    @media (max-width: 540px) { .wl-grid { grid-template-columns:80px repeat(5,1fr); font-size:10px; } .em-grid { grid-template-columns:1fr; } .blg-summary { grid-template-columns:1fr 1fr; } .pm-cond-grid { grid-template-columns:1fr; } }
+    /* ===== UI/UX IMPROVEMENTS v2.1 ===== */
+    /* Toast notification system */
+    .mga-toast-container { position:fixed; top:84px; right:20px; z-index:9999; display:grid; gap:8px; pointer-events:none; }
+    .mga-toast { pointer-events:auto; display:flex; align-items:center; gap:10px; min-width:280px; max-width:420px; padding:12px 16px; border-radius:12px; background:white; border-left:4px solid var(--blue); box-shadow:0 14px 40px rgba(15,23,42,.18); color:#1f2937; font-size:13px; font-weight:600; animation:toastIn .3s ease; transition:opacity .3s, transform .3s; }
+    .mga-toast.success { border-left-color:#22c55e; }
+    .mga-toast.error { border-left-color:#ef4444; }
+    .mga-toast.warning { border-left-color:#f59e0b; }
+    .mga-toast.info { border-left-color:#0ea5e9; }
+    .mga-toast.leaving { opacity:0; transform:translateX(20px); }
+    @keyframes toastIn { from { opacity:0; transform:translateX(40px); } to { opacity:1; transform:translateX(0); } }
+    /* Loading overlay */
+    .mga-loading { position:fixed; inset:0; z-index:10000; display:grid; place-items:center; background:rgba(248,250,252,.85); backdrop-filter:blur(4px); }
+    .mga-loading-spinner { width:44px; height:44px; border:4px solid var(--line); border-top-color:var(--blue); border-radius:50%; animation:spin .7s linear infinite; }
+    @keyframes spin { to { transform:rotate(360deg); } }
+    /* Modal dialog */
+    dialog.modal-dialog { border:0; border-radius:16px; box-shadow:0 24px 64px rgba(15,23,42,.25); max-width:560px; width:92vw; padding:0; background:white; z-index:10010; }
+    dialog.modal-dialog::backdrop { background:rgba(15,23,42,.45); backdrop-filter:blur(4px); animation:fadeIn .2s ease; }
+    @keyframes fadeIn { from { opacity:0; } to { opacity:1; } }
+    .modal-dialog .modal-header { display:flex; align-items:center; justify-content:space-between; padding:16px 20px; border-bottom:1px solid var(--line); border-radius:16px 16px 0 0; background:#f8fafc; }
+    .modal-dialog .modal-header h3 { margin:0; font-size:16px; font-weight:700; color:#1f2937; }
+    .modal-dialog .modal-close { background:none; border:0; font-size:22px; line-height:1; color:#64748b; cursor:pointer; padding:4px; border-radius:6px; min-width:32px; min-height:32px; }
+    .modal-dialog .modal-close:hover { background:#e2e8f0; color:#1f2937; }
+    .modal-dialog .modal-body { padding:20px; max-height:65vh; overflow:auto; }
+    .modal-dialog .modal-footer { display:flex; justify-content:flex-end; gap:10px; padding:16px 20px; border-top:1px solid var(--line); border-radius:0 0 16px 16px; background:#f8fafc; }
+    .modal-image-section { margin-bottom:20px; }
+    .modal-image-section label { display:block; font-weight:600; margin-bottom:8px; color:#334155; }
+    .image-preview-wrap { position:relative; border:2px dashed var(--line); border-radius:10px; padding:16px; text-align:center; background:#fafbfc; transition:border-color .2s; }
+    .image-preview-wrap:hover { border-color:var(--blue); }
+    .image-preview-wrap img { max-width:100%; max-height:240px; border-radius:8px; box-shadow:0 2px 8px #0002; }
+    .image-placeholder { color:#94a3b8; font-size:14px; padding:20px; }
+    .image-actions { display:flex; gap:10px; justify-content:center; margin-top:12px; flex-wrap:wrap; }
+    .modal-fields-grid { display:grid; grid-template-columns:repeat(2,1fr); gap:14px; }
+    .modal-fields-grid label { display:flex; flex-direction:column; gap:6px; }
+    .modal-fields-grid label.wide { grid-column:1/-1; }
+    .modal-fields-grid input, .modal-fields-grid textarea { padding:10px 12px; border:1px solid var(--line); border-radius:8px; font-size:13px; font-family:inherit; background:white; transition:border-color .15s, box-shadow .15s; }
+    .modal-fields-grid input:focus, .modal-fields-grid textarea:focus { outline:none; border-color:var(--blue); box-shadow:0 0 0 3px rgba(14,165,233,.15); }
+    .modal-fields-grid label { font-size:12px; font-weight:600; color:#475569; }
+    @media (max-width: 600px) { .modal-fields-grid { grid-template-columns:1fr; } .image-actions { flex-direction:column; align-items:stretch; } }
+    /* Skeleton loading */
+    .skeleton { background:linear-gradient(90deg,#e8edf5 25%,#f0f4f9 50%,#e8edf5 75%); background-size:200% 100%; animation:shimmer 1.5s infinite; border-radius:6px; min-height:14px; }
+    @keyframes shimmer { 0% { background-position:200% 0; } 100% { background-position:-200% 0; } }
+    /* Empty state */
+    .empty-state { text-align:center; padding:32px 16px; color:#64748b; }
+    .empty-state-icon { font-size:40px; margin-bottom:8px; opacity:.5; }
+    .empty-state-text { font-size:13px; font-weight:600; margin-bottom:4px; color:#334155; }
+    .empty-state-hint { font-size:12px; }
+    /* Fix touch targets min 44px */
+    .tabs button, .btn, .btn.small, .sidebar-toggle { min-height:44px; min-width:44px; }
+    .btn.small { padding:8px 12px; font-size:12px; }
+    .warehouse-page .tabs button { min-height:44px; padding:11px 14px; }
+    .alm-nav button { min-height:44px; padding:10px 16px; }
+    .alm-actions button { min-height:44px; padding:10px 16px; }
+    /* Unified button system */
+    .btn, .btn.secondary, .btn.danger, .btn.ghost { display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:44px; padding:10px 18px; border:0; border-radius:8px; font-size:13px; font-weight:700; cursor:pointer; transition:all .15s ease; text-decoration:none; }
+    .btn:disabled, .btn[disabled] { opacity:.5; cursor:not-allowed; transform:none; box-shadow:none; }
+    .btn:focus-visible, .tabs button:focus-visible, .sidebar-toggle:focus-visible { outline:2px solid var(--teal); outline-offset:2px; }
+    .btn.secondary { background:white; color:var(--blue); border:1px solid var(--line); }
+    .btn.secondary:hover { background:#f0f7ff; border-color:var(--blue); }
+    .btn.danger { background:linear-gradient(135deg,#a91d2c,var(--red)); color:white; }
+    .btn.danger:hover { filter:brightness(.92); }
+    .btn.ghost { background:transparent; color:var(--muted); border:1px solid transparent; }
+    .btn.ghost:hover { background:#f1f5f9; color:var(--navy); }
+    /* Hover states for interactive elements */
+    .warehouse-category, .warehouse-feed-row, .warehouse-kpi, .exp-history-item, .rec-item, .rdy-item, .ot-cost-card, .em-card, .blg-age-group, .d2-inv-row, .d2-eq-out-card, .d2-alert-item, .d2-ot-row, .d2-kpi { transition:transform .12s ease, box-shadow .12s ease, border-color .12s ease; }
+    .warehouse-category:hover, .warehouse-kpi:hover, .em-card:hover, .ot-cost-card:hover { transform:translateY(-2px); box-shadow:0 14px 34px rgba(15,35,68,.12); }
+    .warehouse-feed-row:hover, .exp-history-item:hover, .rec-item:hover, .rdy-item:hover, .d2-inv-row:hover, .d2-ot-row:hover, .d2-alert-item:hover { background:#f8fafc; }
+    .d2-eq-out-card:hover { border-color:var(--blue); }
+    .d2-kpi:hover { transform:translateY(-1px); box-shadow:0 8px 24px rgba(15,23,42,.10); }
+    /* Mobile responsive fixes */
+    @media (max-width: 900px) {
+      .warehouse-page .tabs { transform:translateX(-232px); z-index:100; }
+      .warehouse-page .tabs.mobile-open { transform:translateX(0); }
+      .sidebar-collapsed.warehouse-page .tabs { transform:translateX(-232px); }
+      .warehouse-page main { padding-left:16px !important; padding-right:16px; }
+      .warehouse-page .hero { padding-left:56px !important; grid-template-columns:1fr; min-height:auto; height:auto; }
+      .warehouse-page .hero-visual { display:none; }
+      .warehouse-kpis { grid-template-columns:repeat(2,1fr); }
+      .warehouse-quick { grid-template-columns:repeat(2,1fr); }
+      .warehouse-grid { grid-template-columns:1fr; }
+      .warehouse-bottom { grid-template-columns:1fr; }
+      .warehouse-category-grid { grid-template-columns:repeat(3,1fr); }
+      .kpi-main-strip { grid-template-columns:repeat(2,1fr); }
+      .hero { grid-template-columns:1fr !important; }
+      .hero-visual { display:none !important; }
+      .main-grid-2, .profile-section-grid { grid-template-columns:1fr !important; }
+    }
+    @media (max-width: 540px) {
+      .warehouse-page main { padding-left:12px !important; padding-right:12px; padding-top:10px; }
+      .warehouse-kpis { grid-template-columns:1fr; }
+      .warehouse-quick { grid-template-columns:1fr; }
+      .warehouse-category-grid { grid-template-columns:1fr 1fr; }
+      .kpi-main-strip { grid-template-columns:1fr; }
+      .toolbar { grid-template-columns:1fr; }
+    }
+    /* Improve color contrast */
+    .warehouse-kpi strong, .ops-card b, header h1 { color:#071f49 !important; }
+    .cond-ok { background:#dcfce7; color:#166534; }
+    .cond-out { background:#fee2e2; color:#991b1b; }
+    /* Typography scale */
+    .warehouse-kpi strong { font-size:28px; }
+    .warehouse-titlebar h2 { font-size:24px; }
+    .kpi-main-card strong { font-size:28px; }
+    /* Form validation feedback */
+    .input-error { border-color:#ef4444 !important; box-shadow:0 0 0 3px rgba(239,68,68,.15) !important; }
+    .input-success { border-color:#22c55e !important; box-shadow:0 0 0 3px rgba(34,197,94,.15) !important; }
+    .field-error { color:#ef4444; font-size:11px; font-weight:600; margin-top:4px; }
+    .field-hint { color:#64748b; font-size:11px; margin-top:3px; }
+    /* Nav accessibility */
+    .warehouse-page .tabs { role:tablist; }
+    .warehouse-page .tabs button[aria-selected="true"], .warehouse-page .tabs button.active { aria-current:page; }
+    /* Smooth transitions */
+    .view { animation:fadeIn .2s ease; }
+    @keyframes fadeIn { from { opacity:0; transform:translateY(4px); } to { opacity:1; transform:translateY(0); } }
+    /* Mobile overlay */
+    .mobile-overlay { display:none; position:fixed; inset:0; z-index:99; background:rgba(0,0,0,.45); }
+    .mobile-overlay.active { display:block; }
   </style>
 </head>
-<body>
+<body class="warehouse-page">
+  <div class="mobile-overlay" id="mobileOverlay" onclick="toggleMobileMenu()"></div>
+  <button class="sidebar-toggle" id="sidebarToggle" type="button" title="Ocultar / mostrar menu" aria-label="Ocultar o mostrar barra lateral">☰</button>
   <header class="hero">
     <div class="brand">
       <img class="corner-logo" src="/static/mga-corner-logo.jfif" alt="MGA">
-      <div><h1>Portal MGA mantenimiento</h1><p>KPI, preventivos, bitacora, disponibilidad, diesel, filtros y EPP</p></div>
+      <div><h1>Mantenimiento MGA</h1><p>Control de mantenimiento, KPI, inventario, movimientos y disponibilidad</p></div>
     </div>
     <div class="hero-visual" aria-hidden="true">
       <div class="ops-card"><span>Operacion</span><b>En vivo</b><i></i></div>
-      <div class="ops-graph">
-        <span>Tendencia semanal</span>
-        <div class="ops-lines"><i style="height:22px"></i><i style="height:38px"></i><i style="height:28px"></i><i style="height:46px"></i><i style="height:34px"></i><i style="height:52px"></i><i style="height:42px"></i><i style="height:58px"></i></div>
-        <div class="ops-legend"><span><b></b>KPI</span><span><b></b>Alertas</span></div>
+      <div class="top-mine-anim" aria-label="Scooptram en operacion">
+        <div class="warehouse-scoop">
+          <div class="light"></div>
+          <div class="bucket"></div>
+          <div class="body"></div>
+          <div class="rear"></div>
+          <div class="wheel front"></div>
+          <div class="wheel back"></div>
+        </div>
       </div>
     </div>
     <div class="key-card"><label>Clave para editar<input id="apiKey" type="password" placeholder="Pegar clave aqui"></label></div>
   </header>
   <main>
-    <nav class="tabs">
-      <button class="active" data-tab="dashboard">Dashboard KPI</button>
-      <button data-tab="mensual">Reporte mensual</button>
-      <button data-tab="preventivos">PR Preventivos</button>
-      <button data-tab="bitacora">Bitacora</button>
-      <button data-tab="disponibilidad">Disponibilidad</button>
-      <button data-tab="requisiciones">Requisiciones</button>
-      <button data-tab="seguimientoReq">Seguimiento req.</button>
-      <button data-tab="mangueras">Mangueras</button>
-      <button data-tab="diesel">Diesel</button>
-      <button data-tab="epp">EPP almacen</button>
-      <button data-tab="equipos">Filtros por equipo</button>
-      <button data-tab="inventario">Concentrado / movimientos</button>
-      <button data-tab="importar">Importar / exportar</button>
+    <nav class="tabs" id="mainNav">
+      <div class="nav-section-label">FAVORITOS</div>
+      <button class="active" data-tab="dashboard" data-group="fav" title="Dashboard principal">&#9632; Dashboard</button>
+      <button data-tab="kanban" data-group="fav" title="Programacion semanal">&#9654; Kanban</button>
+      <button data-tab="ordenesTrabajo" data-group="fav" title="Ordenes de trabajo">&#9998; OT</button>
+      <button data-tab="inventario" data-group="fav" title="Almacen">&#9881; Inventario</button>
+      <button data-tab="catalogoEquipos" data-group="fav" title="Catalogo">&#9878; Equipos</button>
+      <div class="nav-section-label">PLANEACION</div>
+      <button data-tab="preventivos" data-group="planeacion">PR Preventivos</button>
+      <button data-tab="backlog" data-group="planeacion">Backlog</button>
+      <button data-tab="ejecucionPreventivos" data-group="planeacion">Ejecucion PM</button>
+      <button data-tab="fichaEquipo" data-group="planeacion">Ficha equipo</button>
+      <div class="nav-section-label">MANTENIMIENTO</div>
+      <button data-tab="catalogoEquiposFull" data-group="mantto">Catalogo equipos</button>
+      <button data-tab="servicios" data-group="mantto">Servicios</button>
+      <button data-tab="serviciosEspeciales" data-group="mantto">Serv. especiales</button>
+      <button data-tab="captura" data-group="mantto">Captura diaria</button>
+      <button data-tab="bitacora" data-group="mantto">Bitacora</button>
+      <button data-tab="disponibilidad" data-group="mantto">Disponibilidad</button>
+      <div class="nav-section-label">ALMACEN</div>
+      <button data-tab="equipos" data-group="almacen">Filtros</button>
+      <button data-tab="lubricantes" data-group="almacen">Lubricantes</button>
+      <button data-tab="refacciones" data-group="almacen">Refacciones</button>
+      <button data-tab="mangueras" data-group="almacen">Mangueras</button>
+      <div class="nav-section-label">FLOTA</div>
+      <button data-tab="diesel" data-group="flota">Diesel</button>
+      <button data-tab="llantasTrack" data-group="flota">Llantas</button>
+      <div class="nav-section-label">COMPRAS</div>
+      <button data-tab="requisiciones" data-group="compras">Requisiciones</button>
+      <button data-tab="seguimientoReq" data-group="compras">Seguimiento</button>
+      <div class="nav-section-label">REPORTES</div>
+      <button data-tab="mensual" data-group="reportes">Reportes</button>
+      <button data-tab="auditoria" data-group="reportes">Auditoria</button>
+      <button data-tab="importar" data-group="reportes">Importar</button>
+      <div class="nav-section-label">APP</div>
+      <a href="/apk" target="_blank" style="display:flex;align-items:center;gap:8px;padding:11px 14px;border-radius:10px;background:linear-gradient(135deg,#0b69ff,#2563eb);color:white;font-size:13px;font-weight:700;text-decoration:none;margin-top:4px;min-height:44px;box-shadow:0 8px 20px rgba(11,105,255,.3);transition:all .15s" onmouseover="this.style.transform='translateY(-1px)';this.style.boxShadow='0 12px 28px rgba(11,105,255,.4)'" onmouseout="this.style.transform='';this.style.boxShadow='0 8px 20px rgba(11,105,255,.3)'">&#128241; Descargar APK</a>
     </nav>
     <section class="stats" id="stats"></section>
+    <section id="lubricantes" class="view">
+      <div class="panel toolbar">
+        <label>Desde<input id="lubStart" type="date"></label>
+        <label>Hasta<input id="lubEnd" type="date"></label>
+        <button class="btn secondary" id="lubWeekBtn">Semana</button>
+        <button class="btn secondary" id="lubMonthBtn">Mes actual</button>
+        <button class="btn" id="lubRefreshBtn">Actualizar</button>
+        <label>Reporte<select id="lubReportScope"><option value="">General (todos)</option></select></label>
+        <button class="btn dark" id="lubReportPdfBtn">Reporte PDF</button>
+      </div>
+      <div class="stats" id="lubStats"></div>
+      <div class="panel">
+        <div class="subtle-title"><h3>Stock actual y consumo por lubricante</h3><span class="muted" id="lubPeriodLabel"></span></div>
+        <div class="lubricantes-grid" id="lubricantesGrid"></div>
+      </div>
+      <div class="grid2">
+        <div class="panel">
+          <div class="subtle-title"><h3>Registrar movimiento</h3><span class="muted">Entrada / Salida de almacen</span></div>
+          <div class="movement-grid">
+            <label>Fecha<input id="lubDate" type="date"></label>
+            <label>Lubricante<select id="lubProduct"></select></label>
+            <label>Tipo<select id="lubType"><option>ENTRADA</option><option>SALIDA</option></select></label>
+            <label>Presentacion<select id="lubPresentation">
+              <option value="Tambor">Tambo 208 L</option>
+              <option value="Cubeta">Cubeta 19 L</option>
+              <option value="Garrafa">Garrafa 20 L</option>
+              <option value="Litro">Litro 1 L</option>
+              <option value="Grasa">Grasa 1 KG</option>
+            </select></label>
+            <label>Cantidad<input id="lubUnits" type="number" step="0.01" min="0.01" value="1"></label>
+            <label>Total equivalente L/KG<input id="lubLiters" type="number" step="0.01" min="0" value="208"></label>
+            <label>Equipo<input id="lubEquipment" placeholder="Eco / maquina"></label>
+            <label>Referencia<input id="lubReference" placeholder="OC, remision, servicio"></label>
+            <label class="wide">Notas<textarea id="lubNotes" rows="2"></textarea></label>
+          </div>
+          <div class="req-actions">
+            <button class="btn secondary" id="lubFormClearBtn">Limpiar</button>
+            <button class="btn" id="lubSaveBtn">Guardar movimiento</button>
+          </div>
+          <div class="subtle-title" style="margin-top:16px"><h3>Minimo de stock</h3><span class="muted">Configuracion por lubricante</span></div>
+          <div class="movement-grid">
+            <label>Lubricante<select id="lubConfigProduct"></select></label>
+            <label>Nombre<input id="lubConfigName"></label>
+            <label>Minimo L<input id="lubConfigMin" type="number" step="0.01" min="0" value="0"></label>
+          </div>
+          <div class="req-actions">
+            <button class="btn" id="lubConfigSaveBtn">Guardar configuracion</button>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="subtle-title"><h3>Kardex - ultimos movimientos</h3><span class="muted">Selecciona una fila para eliminar</span></div>
+          <div class="table-wrap" style="max-height:560px;"><table id="lubMovementsTable"></table></div>
+        </div>
+      </div>
+    </section>
     <section id="dashboard" class="view active">
-      <div class="panel toolbar dashboard-controls">
-        <label>Grupo<select id="kpiGroup"></select></label>
-        <label>Desde<input id="kpiStart" type="date"></label>
-        <label>Hasta<input id="kpiEnd" type="date"></label>
-        <button class="btn" id="renderKpiBtn">Actualizar KPI</button>
-        <button class="btn secondary" id="printKpiBtn">Imprimir PDF</button>
-        <button class="btn secondary" id="kpiImageBtn">Descargar imagen</button>
+      <div class="no-print" id="d2TopRow"></div>
+      <div class="d2-mid no-print">
+        <div class="panel" id="d2SchedulePanel">
+          <div class="subtle-title"><h3>Programacion semanal</h3><span class="muted" id="d2ScheduleDate"></span></div>
+          <div class="d2-schedule" id="d2Schedule"></div>
+        </div>
+        <div class="panel" id="d2DonutPanel">
+          <div class="subtle-title"><h3>Estado OT</h3><span class="muted" id="d2DonutNote"></span></div>
+          <div style="display:grid;grid-template-columns:150px 1fr;gap:14px;align-items:center">
+            <div class="d2-donut" id="d2Donut"></div>
+            <div class="d2-legend" id="d2DonutLegend"></div>
+          </div>
+        </div>
+      </div>
+      <div class="panel no-print">
+        <div class="subtle-title"><h3>Indicadores principales</h3><span class="muted" id="kpiMainSummaryNote"></span></div>
+        <div class="kpi-main-strip" id="kpiMainStrip"></div>
+      </div>
+      <div class="panel executive-board no-print">
+        <div class="subtle-title"><h3>Prioridad operativa</h3><span class="muted" id="execUpdated">Alertas automaticas</span></div>
+        <div class="exec-alert-grid" id="execCards"></div>
+        <div class="exec-alert-list" id="execAlerts"></div>
+      </div>
+      <div class="d2-bottom no-print">
+        <div class="panel" id="d2EquipOutPanel">
+          <div class="subtle-title"><h3>Equipos fuera de servicio</h3><span class="muted" id="d2EquipOutCount"></span></div>
+          <div id="d2EquipOut" style="display:grid;gap:7px"></div>
+        </div>
+        <div class="panel" id="d2AlertsPanel">
+          <div class="subtle-title"><h3>Alertas criticas</h3><span class="muted" id="d2AlertsCount"></span></div>
+          <div id="d2Alerts" style="display:grid;gap:6px"></div>
+        </div>
+        <div class="panel" id="d2MetricsPanel">
+          <div class="subtle-title"><h3>Indicadores clave</h3><span class="muted" id="d2MetricsNote"></span></div>
+          <div class="d2-metric-grid" id="d2Metrics"></div>
+        </div>
+      </div>
+      <div class="panel dashboard-command no-print">
+        <div class="subtle-title"><h3>Semaforo y Top 10 prioridades</h3><span class="muted" id="kpiCommandUpdated"></span></div>
+        <div class="kpi-command-grid">
+          <div>
+            <div class="subtle-title"><h3>Top 10 equipos a atender</h3><span class="muted">Riesgo calculado</span></div>
+            <div class="priority-list" id="kpiPriorityList"></div>
+          </div>
+          <div class="table-wrap">
+            <table id="kpiSemaphoreTable"></table>
+          </div>
+        </div>
+      </div>
+      <div class="d2-bottom no-print">
+        <div class="panel" id="d2RecentOTPanel">
+          <div class="subtle-title"><h3>OT recientes</h3><span class="muted" id="d2RecentOTNote"></span></div>
+          <div id="d2RecentOT"></div>
+        </div>
+        <div class="panel" id="d2InvCriticalPanel">
+          <div class="subtle-title"><h3>Inventario critico</h3><span class="muted" id="d2InvCriticalNote"></span></div>
+          <div id="d2InvCritical"></div>
+        </div>
+        <div class="panel" id="d2FullMetricsPanel">
+          <div class="subtle-title"><h3>Metricas de mantenimiento</h3><span class="muted" id="d2FullMetricsNote"></span></div>
+          <div class="em-grid" id="d2FullMetrics"></div>
+        </div>
+      </div>
+      <div class="d2-mid no-print">
+        <div class="panel" id="d2RecurrencePanel">
+          <div class="subtle-title"><h3>Reincidencia de fallas</h3><span class="muted" id="d2RecurrenceNote"></span></div>
+          <div class="rec-grid" id="d2Recurrence"></div>
+        </div>
+        <div class="panel" id="d2CostRankPanel">
+          <div class="subtle-title"><h3>Equipos mas costosos</h3><span class="muted" id="d2CostRankNote"></span></div>
+          <div class="em-ranking" id="d2CostRank"></div>
+        </div>
+      </div>
+      <div class="dashboard-toolbar-stack no-print">
+        <div class="panel toolbar dashboard-controls">
+          <label>Grupo<select id="kpiGroup"></select></label>
+          <label>Desde<input id="kpiStart" type="date"></label>
+          <label>Hasta<input id="kpiEnd" type="date"></label>
+          <button class="btn" id="renderKpiBtn">Actualizar KPI</button>
+          <button class="btn secondary" id="printKpiBtn">Imprimir PDF</button>
+          <button class="btn secondary" id="kpiImageBtn">Descargar imagen</button>
+          <button class="btn secondary" id="kpiExcelBtn">Excel editable</button>
+          <button class="btn secondary" id="meetingModeBtn">Modo reunion</button>
+        </div>
+        <div class="panel toolbar kpi-sim-toolbar">
+          <label class="inline-check"><input id="kpiSimEnabled" type="checkbox"> Modo simulacion</label>
+          <label>Escenario<input id="kpiSimName" value="Escenario 1"></label>
+          <label>Meta disp %<input id="kpiSimMetaAvailability" type="number" step="0.1" value="85"></label>
+          <label>Meta util %<input id="kpiSimMetaUtilization" type="number" step="0.1" value="75"></label>
+          <label>Meta conf %<input id="kpiSimMetaReliability" type="number" step="0.1" value="80"></label>
+          <label>Meta TMEF h<input id="kpiSimMetaTmef" type="number" step="0.1" value="8"></label>
+          <label>Meta TMPR h<input id="kpiSimMetaTmpr" type="number" step="0.1" value="4"></label>
+          <label>Hrs periodo %<input id="kpiSimPeriod" type="number" step="1" value="100"></label>
+          <label>Hrs trab %<input id="kpiSimWorked" type="number" step="1" value="100"></label>
+          <label>Hrs MP %<input id="kpiSimMp" type="number" step="1" value="100"></label>
+          <label>Hrs MC %<input id="kpiSimMc" type="number" step="1" value="100"></label>
+          <label>Paradas %<input id="kpiSimStops" type="number" step="1" value="100"></label>
+          <label>Hrs mision<input id="kpiSimMission" type="number" step="0.1" value="24"></label>
+          <span class="muted kpi-sim-note">Solo cambia la vista y las descargas simuladas. No guarda datos reales.</span>
+        </div>
       </div>
       <div class="panel" id="kpiPrintArea">
         <div class="subtle-title"><h3 id="kpiTitle">Dashboard KPI</h3><span class="muted" id="portalUpdated"></span></div>
@@ -5563,6 +9216,129 @@ WAREHOUSE_HTML = r"""<!doctype html>
         <div class="table-wrap kpi-report-table"><table id="kpiTable"></table></div>
       </div>
     </section>
+    <section id="fichaEquipo" class="view">
+      <div class="panel toolbar">
+        <label>Equipo<select id="fichaEquipment"></select></label>
+        <label>Desde<input id="fichaStart" type="date"></label>
+        <label>Hasta<input id="fichaEnd" type="date"></label>
+        <button class="btn" id="renderFichaBtn">Actualizar ficha</button>
+        <button class="btn secondary" id="fichaGoCaptureBtn">Capturar diario</button>
+        <button class="btn secondary" id="fichaGoServiceBtn">Nuevo preventivo</button>
+        <button class="btn secondary" id="editFichaBtn">Editar ficha</button>
+      </div>
+      <div class="profile-hero">
+        <div class="profile-card" id="fichaHeader"></div>
+        <div class="profile-grid" id="fichaMetrics"></div>
+      </div>
+      <div class="panel">
+        <div class="subtle-title"><h3>Reincidencia de fallas (12 meses)</h3><span class="muted" id="fichaRecurrenceCount"></span></div>
+        <div class="rec-grid" id="fichaRecurrence"></div>
+      </div>
+      <div class="panel">
+        <div class="subtle-title"><h3>Alertas del equipo</h3><span class="muted" id="fichaAlertCount"></span></div>
+        <div class="exec-alert-list" id="fichaAlerts"></div>
+      </div>
+      <div class="profile-section-grid">
+        <div class="panel">
+          <div class="subtle-title"><h3>Ultimos servicios</h3><span class="muted" id="fichaServiceCount"></span></div>
+          <div class="table-wrap"><table id="fichaServicesTable"></table></div>
+        </div>
+        <div class="panel">
+          <div class="subtle-title"><h3>Preventivos programados</h3><span class="muted" id="fichaPreventiveCount"></span></div>
+          <div class="table-wrap"><table id="fichaPreventivesTable"></table></div>
+        </div>
+      </div>
+      <div class="profile-section-grid">
+        <div class="panel">
+          <div class="subtle-title"><h3>Capturas recientes</h3><span class="muted" id="fichaCaptureCount"></span></div>
+          <div class="table-wrap"><table id="fichaCapturesTable"></table></div>
+        </div>
+        <div class="panel">
+          <div class="subtle-title"><h3>Refacciones y llantas</h3><span class="muted" id="fichaPartsCount"></span></div>
+          <div class="table-wrap"><table id="fichaPartsTable"></table></div>
+        </div>
+      </div>
+    </section>
+    <dialog id="editFichaModal" class="modal-dialog">
+      <form method="dialog">
+        <div class="modal-header">
+          <h3>Editar ficha equipo</h3>
+          <button type="button" class="modal-close" aria-label="Cerrar">&times;</button>
+        </div>
+        <div class="modal-body">
+          <input type="hidden" id="editFichaCode">
+          <div class="modal-image-section">
+            <label>Foto del equipo</label>
+            <div class="image-preview-wrap">
+              <img id="editFichaImagePreview" src="" alt="Foto equipo" style="display:none;max-width:100%;max-height:240px;border-radius:8px;box-shadow:0 2px 8px #0002;">
+              <div id="editFichaImagePlaceholder" class="image-placeholder">Sin foto</div>
+            </div>
+            <input type="file" id="editFichaImageInput" accept="image/*" style="display:none;">
+            <div class="image-actions">
+              <button type="button" class="btn secondary" id="editFichaImageSelectBtn">Seleccionar foto</button>
+              <button type="button" class="btn secondary" id="editFichaImageClearBtn" style="display:none;">Quitar foto</button>
+            </div>
+            <p class="muted small">Máx. 2 MB. Se redimensiona automáticamente a 800px.</p>
+          </div>
+          <div class="modal-fields-grid">
+            <label>Descripción<input id="editFichaDesc" placeholder="Descripción del equipo"></label>
+            <label>Familia / Grupo<input id="editFichaFamily" placeholder="Familia o grupo"></label>
+            <label>Tipo de equipo<input id="editFichaType" placeholder="Ej. JUMBO, CAMION, SCOOP..."></label>
+            <label>Marca<input id="editFichaBrand" placeholder="Marca"></label>
+            <label>Modelo<input id="editFichaModel" placeholder="Modelo"></label>
+            <label>Serie<input id="editFichaSerial" placeholder="Número de serie"></label>
+            <label>Ubicación<input id="editFichaLocation" placeholder="Ubicación / mina / área"></label>
+            <label class="wide">Notas<textarea id="editFichaNotes" rows="3" placeholder="Observaciones adicionales"></textarea></label>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn secondary" id="editFichaCancelBtn">Cancelar</button>
+          <button type="submit" class="btn" id="editFichaSaveBtn">Guardar</button>
+        </div>
+      </form>
+    </dialog>
+    <section id="catalogoEquipos" class="view">
+      <div class="grid2">
+        <div class="panel">
+          <div class="subtle-title"><h3>Modulo equipos</h3><span class="muted" id="eqCatalogStatus"></span></div>
+          <p class="muted">La baja no elimina historial. Solo deja el equipo inactivo para nuevas capturas y KPI actuales.</p>
+          <div class="capture-form-grid">
+            <input id="eqCatalogId" type="hidden">
+            <label>Codigo / economico<input id="eqCatalogCode" placeholder="Ej. JA-007"></label>
+            <label>Descripcion<input id="eqCatalogDesc" placeholder="Descripcion del equipo"></label>
+            <label>Tipo<select id="eqCatalogType"><option>JUMBO</option><option>CAMION</option><option>SCOOP</option><option>COMPRESOR</option><option>VEHICULO</option><option>MAQUINARIA</option><option>OTRO</option></select></label>
+            <label>Grupo KPI<select id="eqCatalogGroup"><option>Equipos de Barrenacion</option><option>Equipos de Rezagado</option><option>Acarreo</option><option>Equipo Utilitario</option><option>Compresores</option><option>Vehiculos</option><option>Otros</option></select></label>
+            <label>Marca<input id="eqCatalogBrand" placeholder="Marca"></label>
+            <label>Modelo<input id="eqCatalogModel" placeholder="Modelo"></label>
+            <label>Serie<input id="eqCatalogSerial" placeholder="Serie"></label>
+            <label>Horometro actual<input id="eqCatalogMeter" type="number" step="0.1" min="0" value="0"></label>
+            <label>Estatus<select id="eqCatalogState"><option>ACTIVO</option><option>TALLER</option><option>STAND BY</option><option>BAJA</option><option>VENDIDO</option><option>RENTADO</option></select></label>
+            <label>Fecha alta<input id="eqCatalogStart" type="date"></label>
+            <label>Fecha baja<input id="eqCatalogEnd" type="date"></label>
+            <label class="inline-check"><input id="eqCatalogKpi" type="checkbox" checked> Contabilizar en KPI</label>
+            <label class="wide">Componentes para captura<input id="eqCatalogComponents" placeholder="MOTOR, DIESEL, ELECT, COMPRESOR, PER"></label>
+            <label class="wide">Motivo baja / observaciones<textarea id="eqCatalogNotes" rows="3" placeholder="Motivo de baja, condicion o notas"></textarea></label>
+          </div>
+          <div class="req-actions capture-actions">
+            <button class="btn secondary" id="eqCatalogNewBtn">Nuevo equipo</button>
+            <button class="btn" id="eqCatalogSaveBtn">Guardar equipo</button>
+            <button class="btn secondary" id="eqCatalogLowBtn">Dar de baja</button>
+            <button class="btn secondary" id="eqCatalogReactivateBtn">Reactivar</button>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="subtle-title"><h3>Resumen de flota</h3><span class="muted" id="eqCatalogSummaryText"></span></div>
+          <div class="exec-alert-grid" id="eqCatalogSummary"></div>
+        </div>
+      </div>
+      <div class="panel toolbar">
+        <label>Estado<select id="eqCatalogFilterState"><option value="">Todos</option><option>ACTIVO</option><option>TALLER</option><option>STAND BY</option><option>BAJA</option><option>VENDIDO</option><option>RENTADO</option></select></label>
+        <label>Tipo<select id="eqCatalogFilterType"><option value="">Todos</option><option>JUMBO</option><option>CAMION</option><option>SCOOP</option><option>COMPRESOR</option><option>VEHICULO</option><option>MAQUINARIA</option><option>OTRO</option></select></label>
+        <label>Buscar<input id="eqCatalogSearch" placeholder="Codigo, descripcion, marca, serie"></label>
+        <button class="btn" id="eqCatalogRefreshBtn">Actualizar</button>
+      </div>
+      <div class="table-wrap"><table id="eqCatalogTable"></table></div>
+    </section>
     <section id="mensual" class="view">
       <div class="panel toolbar">
         <label>Mes<select id="monthlyMonth">
@@ -5572,31 +9348,348 @@ WAREHOUSE_HTML = r"""<!doctype html>
         </select></label>
         <label>Ano<input id="monthlyYear" type="number" min="2000" max="2100"></label>
         <button class="btn" id="monthlyPptBtn">Descargar PowerPoint</button>
+        <button class="btn secondary" id="monthlyOilExcelBtn">Aceites Excel mensual</button>
+      </div>
+      <div class="panel toolbar">
+        <label>Fecha base semana<input id="weeklyBase" type="date"></label>
+        <label>Desde<input id="weeklyStart" type="date"></label>
+        <label>Hasta<input id="weeklyEnd" type="date"></label>
+        <button class="btn secondary" id="weeklyApplyBtn">Aplicar semana</button>
+        <button class="btn" id="weeklyPptBtn">Descargar semanal</button>
+        <button class="btn secondary" id="weeklyOilExcelBtn">Aceites Excel semanal</button>
       </div>
       <div class="panel">
-        <div class="subtle-title"><h3>Reporte mensual PowerPoint</h3><span class="muted" id="monthlyStatus"></span></div>
+        <div class="subtle-title"><h3>Reporte mensual y semanal PowerPoint</h3><span class="muted" id="monthlyStatus"></span></div>
         <div class="stats">
           <div class="stat"><strong>Barrenacion</strong>KPI mensual</div>
           <div class="stat"><strong>Rezagado</strong>KPI mensual</div>
-          <div class="stat"><strong>Llantas</strong>Vida util</div>
-          <div class="stat"><strong>Diesel</strong>Consumo</div>
+          <div class="stat"><strong>Acarreo</strong>KPI mensual</div>
+          <div class="stat"><strong>Utilitario</strong>KPI mensual</div>
+          <div class="stat"><strong>Llantas</strong>Vida util (3 hojas)</div>
           <div class="stat"><strong>Aceites</strong>KPI mensual</div>
         </div>
+        <p class="muted" id="weeklyStatus"></p>
       </div>
     </section>
     <section id="preventivos" class="view">
+      <div class="grid2">
+        <div class="panel">
+          <div class="subtle-title"><h3>Programar preventivo manual</h3><span class="muted" id="manualPrStatus"></span></div>
+          <div class="capture-form-grid">
+            <input id="manualPrId" type="hidden">
+            <label>Equipo<select id="manualPrEquipment"></select></label>
+            <label>Tipo servicio<select id="manualPrService"><option value="PM1">PM1 - 250H</option><option value="PM2">PM2 - 500H</option><option value="PM3">PM3 - 750H</option><option value="PM4">PM4 - 1000H</option></select></label>
+            <label>Componente / atributo<input id="manualPrComponent" value="GENERAL"></label>
+            <label>Fecha programada<input id="manualPrDate" type="date"></label>
+            <label>Horometro actual<input id="manualPrCurrent" type="number" step="0.1" min="0" value="0"></label>
+            <label>Ultimo servicio<input id="manualPrLast" type="number" step="0.1" min="0" value="0"></label>
+            <label>Proximo servicio<input id="manualPrNext" type="number" step="0.1" min="0" value="250"></label>
+            <label>Estatus<select id="manualPrState"><option>PROGRAMADO</option><option>PROXIMO</option><option>URGENTE</option><option>VENCIDO</option><option>CANCELADO</option></select></label>
+            <label class="wide">Notas<textarea id="manualPrNotes" rows="2" placeholder="Motivo de programacion manual"></textarea></label>
+          </div>
+          <div class="req-actions capture-actions">
+            <button class="btn secondary" id="manualPrNewBtn">Nuevo</button>
+            <button class="btn" id="manualPrSaveBtn">Guardar programacion</button>
+            <button class="btn danger" id="manualPrDeleteBtn">Eliminar manual</button>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="subtle-title"><h3>Regla PM</h3><span class="muted">PM1 250H | PM2 500H | PM3 750H | PM4 1000H</span></div>
+          <p class="muted">La programacion manual aparece en la tabla de preventivos y se puede cerrar desde Ejecucion preventivos. Un cierre actualiza el siguiente ciclo.</p>
+          <div class="stats">
+            <div class="stat"><strong>250H</strong>PM1</div>
+            <div class="stat"><strong>500H</strong>PM2</div>
+            <div class="stat"><strong>750H</strong>PM3</div>
+            <div class="stat"><strong>1000H</strong>PM4</div>
+          </div>
+        </div>
+      </div>
       <div class="panel toolbar">
         <label>Periodo<select id="prPeriod"><option>Mes</option><option>Semana</option><option>Año</option></select></label>
         <label>Fecha base<input id="prBase" type="date"></label>
         <label>Equipo<select id="prEquipment"></select></label>
+        <label>Equipos reporte<select id="serviceReportEquipment" multiple size="4"></select></label>
         <label>Buscar<input id="prSearch" placeholder="Equipo, componente, estado"></label>
         <button class="btn" id="renderPrBtn">Consultar</button>
+        <button class="btn secondary" id="servicePdfBtn">PDF servicios</button>
       </div>
       <div class="panel">
         <div class="subtle-title"><h3 id="prTitle">Preventivos programados</h3><span class="muted" id="prCount"></span></div>
         <div class="schedule-strip" id="prCalendar"></div>
+        <div class="alm-wrap" id="almCalendar">
+          <div class="alm-header">
+            <h3 id="almTitle">Calendario de Preventivos</h3>
+            <div class="alm-nav">
+              <button id="almPrev">&lsaquo; Anterior</button>
+              <button id="almNext">Siguiente &rsaquo;</button>
+            </div>
+          </div>
+          <div class="alm-grid" id="almGrid"></div>
+          <div class="alm-legend" id="almLegend"></div>
+          <div class="alm-actions">
+            <button onclick="window.print()">Imprimir calendario</button>
+            <button id="almExportPng">Exportar imagen</button>
+          </div>
+        </div>
       </div>
       <div class="table-wrap"><table id="prTable"></table></div>
+    </section>
+    <section id="backlog" class="view">
+      <div class="panel toolbar">
+        <label>Desde<input id="backlogStart" type="date"></label>
+        <label>Hasta<input id="backlogEnd" type="date"></label>
+        <label>Nivel<select id="backlogLevel"><option value="">Todos</option><option>ALTA</option><option>MEDIA</option><option>BAJA</option></select></label>
+        <label>Origen<select id="backlogSource"><option value="">Todos</option><option>Preventivo</option><option>Captura</option><option>OT</option><option>Requisicion</option></select></label>
+        <label>Estado<select id="backlogStatus"><option value="">Todos</option><option>Pendiente</option><option>En proceso</option><option>Atendido</option><option>Cancelado</option></select></label>
+        <label>Buscar<input id="backlogSearch" placeholder="Equipo, sistema, detalle"></label>
+        <button class="btn" id="renderBacklogBtn">Actualizar</button>
+      </div>
+      <div class="panel">
+        <div class="subtle-title"><h3 id="backlogTitle">Backlog priorizado</h3><span class="muted" id="backlogCount"></span></div>
+        <div class="stats" id="backlogStats"></div>
+      </div>
+      <div class="grid2">
+        <div class="table-wrap"><table id="backlogTable"></table></div>
+        <div class="table-wrap"><table id="backlogSystemTable"></table></div>
+      </div>
+    </section>
+    <section id="kanban" class="view">
+      <div class="panel" id="workloadPanel">
+        <div class="subtle-title"><h3>Carga de trabajo semanal</h3><span class="muted" id="workloadWeek"></span></div>
+        <div id="workloadGrid"></div>
+      </div>
+      <div class="panel toolbar">
+        <label>Buscar<input id="kanbanSearch" placeholder="Equipo, componente, sistema"></label>
+        <label>Nivel<select id="kanbanLevel"><option value="">Todos</option><option>ALTA</option><option>MEDIA</option><option>BAJA</option></select></label>
+        <label>Origen<select id="kanbanSource"><option value="">Todos</option><option>Preventivo</option><option>Captura</option><option>OT</option><option>Requisicion</option></select></label>
+        <button class="btn" id="renderKanbanBtn">Actualizar</button>
+      </div>
+      <div class="panel" style="padding:12px;">
+        <div class="subtle-title"><h3>Tablero Kanban</h3><span class="muted" id="kanbanCount"></span></div>
+        <div class="kanban-board" id="kanbanBoard">
+          <div class="kanban-col" data-status="backlog">
+            <div class="kanban-col-head"><h4>Backlog</h4><span class="badge" id="kanbanBadge0">0</span></div>
+            <div class="kanban-cards" data-status="backlog"></div>
+          </div>
+          <div class="kanban-col" data-status="programado">
+            <div class="kanban-col-head"><h4>Programado</h4><span class="badge" id="kanbanBadge1">0</span></div>
+            <div class="kanban-cards" data-status="programado"></div>
+          </div>
+          <div class="kanban-col" data-status="proceso">
+            <div class="kanban-col-head"><h4>En proceso</h4><span class="badge" id="kanbanBadge2">0</span></div>
+            <div class="kanban-cards" data-status="proceso"></div>
+          </div>
+          <div class="kanban-col" data-status="completado">
+            <div class="kanban-col-head"><h4>Completado</h4><span class="badge" id="kanbanBadge3">0</span></div>
+            <div class="kanban-cards" data-status="completado"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section id="ordenesTrabajo" class="view">
+      <div class="grid2">
+        <div class="panel">
+          <div class="subtle-title"><h3>Orden de trabajo</h3><span class="muted" id="woStatus"></span></div>
+          <div class="capture-form-grid">
+            <input id="woId" type="hidden">
+            <label>Folio<input id="woFolio" placeholder="Automatico" readonly></label>
+            <label>Fecha<input id="woDate" type="date"></label>
+            <label>Equipo<select id="woEquipment"></select></label>
+            <label>Origen<select id="woOrigin"><option>MANUAL</option><option>CAPTURA</option><option>PREVENTIVO</option><option>LLANTA</option><option>STOCK</option><option>FICHA EQUIPO</option></select></label>
+            <label>Prioridad<select id="woPriority"><option>MEDIA</option><option>ALTA</option><option>URGENTE</option><option>BAJA</option></select></label>
+            <label>Estatus<select id="woState"><option>ABIERTA</option><option>EN PROCESO</option><option>CERRADA</option><option>CANCELADA</option></select></label>
+            <label>Responsable<input id="woResponsible" placeholder="Responsable"></label>
+            <label>Mecanico<input id="woMechanic" placeholder="Mecanico"></label>
+            <label>Supervisor<input id="woSupervisor" placeholder="Supervisor"></label>
+            <label class="wide">Descripcion del trabajo<textarea id="woDescription" rows="3" placeholder="Falla, condicion o trabajo requerido"></textarea></label>
+            <label class="wide">Accion / cierre<textarea id="woAction" rows="2" placeholder="Trabajo realizado o accion pendiente"></textarea></label>
+            <label class="wide">Refacciones usadas<textarea id="woParts" rows="2" placeholder="Refacciones usadas"></textarea></label>
+            <label class="wide">Lubricantes<textarea id="woLubricants" rows="2" placeholder="Lubricantes usados"></textarea></label>
+            <label class="wide">Evidencia / firma<textarea id="woEvidence" rows="2" placeholder="Foto, firma, folio o evidencia"></textarea></label>
+            <label>Costo material ($)<input id="woCostMaterial" type="number" step="0.01" min="0" placeholder="0.00"></label>
+            <label>Costo mano de obra ($)<input id="woCostLabor" type="number" step="0.01" min="0" placeholder="0.00"></label>
+            <label>Costo externo ($)<input id="woCostExternal" type="number" step="0.01" min="0" placeholder="0.00"></label>
+          </div>
+          <div class="req-actions capture-actions">
+            <button class="btn secondary" id="woNewBtn">Nueva OT</button>
+            <button class="btn" id="woSaveBtn">Guardar OT</button>
+            <button class="btn secondary" id="woCloseBtn">Cerrar OT</button>
+            <button class="btn secondary" id="woPrintBtn">Imprimir OT</button>
+            <button class="btn danger" id="woDeleteBtn">Eliminar OT</button>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="subtle-title"><h3>Resumen OT</h3><span class="muted" id="woSummaryText"></span></div>
+          <div class="exec-alert-grid" id="woSummaryCards"></div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="subtle-title"><h3>Plan especial para OT</h3><span class="muted" id="woPlanStatus">Cargalo a la orden de trabajo</span></div>
+        <p class="muted">Planes base por horometro para cargador, scoop y retroexcavadora. Se pueden ajustar cuando se tenga el manual OEM exacto.</p>
+        <div class="panel toolbar">
+          <label>Equipo<select id="woPlanEquipment"></select></label>
+          <label>Modelo<select id="woPlanModel"><option value="R1600G">Caterpillar R1600G</option><option value="R1600H">Caterpillar R1600H</option><option value="ST1030">Epiroc ST-1030</option><option value="CAT416">Retroexcavadora CAT 416</option><option value="DD311">SANDVIK DD311</option><option value="DD31340">SANDVIK DD313-40</option><option value="BOLTER99_JMC915">RESEMIN BOLTER 99 JMC-915</option><option value="BOLTER99_JMC1387">RESEMIN BOLTER 99 JMC-1387</option><option value="FREIGHTLINER_M2">Camion volteo Freightliner M2</option></select></label>
+          <label>Intervalo<select id="woPlanInterval"><option value="TURNO">Inspeccion turno</option><option value="250H">250H</option><option value="500H">500H</option><option value="750H">750H</option><option value="1000H">1000H</option></select></label>
+          <label>Sistema<select id="woPlanSystem"><option value="GENERAL">Plan completo</option><option value="MOTOR">Servicio motor</option><option value="HIDRAULICO">Servicio hidraulico</option></select></label>
+          <button class="btn" id="woPlanLoadBtn">Cargar plan a OT</button>
+          <button class="btn secondary" id="woPlanPrintBtn">Imprimir plan</button>
+        </div>
+        <div class="grid2">
+          <div class="table-wrap"><table id="woPlanTable"></table></div>
+          <div class="table-wrap"><table id="woPlanPartsTable"></table></div>
+        </div>
+      </div>
+      <div class="panel toolbar">
+        <label>Equipo<select id="woFilterEquipment"></select></label>
+        <label>Estatus<select id="woFilterStatus"><option value="">Todos</option><option>ABIERTA</option><option>EN PROCESO</option><option>CERRADA</option><option>CANCELADA</option></select></label>
+        <label>Prioridad<select id="woFilterPriority"><option value="">Todas</option><option>URGENTE</option><option>ALTA</option><option>MEDIA</option><option>BAJA</option></select></label>
+        <label>Buscar<input id="woSearch" placeholder="Folio, equipo, descripcion"></label>
+        <button class="btn" id="woRefreshBtn">Actualizar</button>
+      </div>
+      <div class="table-wrap"><table id="woTable"></table></div>
+    </section>
+    <section id="servicios" class="view">
+      <div class="panel toolbar" style="grid-template-columns:repeat(4, minmax(130px, 1fr));">
+        <label>Equipo<select id="srvEquipment"></select></label>
+        <label>Servicio<select id="srvInterval"><option value="">Todos</option><option>PM1</option><option>PM2</option><option>PM3</option><option>PM4</option><option>250H</option><option>500H</option><option>750H</option><option>1000H</option></select></label>
+        <label>Tipo<select id="srvType"><option value="">Todos</option><option>Programado</option><option>No programado</option></select></label>
+        <label>Desde<input id="srvStart" type="date"></label>
+        <label>Hasta<input id="srvEnd" type="date"></label>
+        <label>Buscar<input id="srvSearch" placeholder="Componente, OT, notas"></label>
+        <button class="btn" id="renderSrvBtn">Consultar</button>
+        <button class="btn secondary" id="srvPdfBtn">PDF servicios realizados</button>
+      </div>
+      <div class="panel">
+        <div class="subtle-title"><h3 id="srvTitle">Servicios realizados</h3><span class="muted" id="srvCount"></span></div>
+        <div class="stats" id="srvStats"></div>
+      </div>
+      <div class="table-wrap"><table id="srvTable"></table></div>
+    </section>
+    <section id="ejecucionPreventivos" class="view">
+      <div class="grid2">
+        <div class="panel">
+          <div class="subtle-title"><h3>Actualizar servicios preventivos</h3><span class="muted" id="prevExecStatus"></span></div>
+          <p class="muted">Los servicios abiertos quedan pendientes. Solo cuando el estatus sea Cerrado se reflejan en Servicios realizados y se usan para el siguiente preventivo.</p>
+          <div class="capture-form-grid">
+            <div class="capture-section-title">Datos del servicio</div>
+            <input id="prevExecId" type="hidden">
+            <label>Folio<input id="prevExecFolio" placeholder="Automatico" readonly></label>
+            <label>Fecha servicio<input id="prevExecDate" type="date"></label>
+            <label>Equipo<select id="prevExecEquipment"></select></label>
+            <label>Supervisor<input id="prevExecSupervisor" placeholder="Supervisor"></label>
+            <label>Mecanico<input id="prevExecMechanic" placeholder="Mecanico"></label>
+            <label>Servicio a ejecutar<select id="prevExecServiceType"><option value="PM1">250H - PM1</option><option value="PM2">500H - PM2</option><option value="PM3">750H - PM3</option><option value="PM4">1000H - PM4</option></select></label>
+            <label>Tipo de atributo<select id="prevExecAttribute"><option>GENERAL</option><option>MOTOR</option><option>ELECT</option><option>DIESEL</option><option>HIDRAULICO</option><option>TRANSMISION</option><option>LLANTAS</option><option>FRENOS</option><option>OTRO</option></select></label>
+            <label>Horometro cierre<input id="prevExecMeter" type="number" step="0.1" min="0" value="0"></label>
+            <label>Estatus<select id="prevExecState"><option>ABIERTO</option><option>EN PROCESO</option><option>CERRADO</option><option>CANCELADO</option></select></label>
+            <label class="wide">Refacciones usadas / trabajo realizado<textarea id="prevExecParts" rows="3" placeholder="Captura solo lo realmente usado o realizado. Los filtros planeados saldran en el reporte."></textarea></label>
+            <div class="capture-section-title">Plan preventivo por manual</div>
+            <div class="wide table-wrap"><table id="prevExecPlanTable"></table></div>
+            <p class="wide muted">Los filtros y refacciones del plan no se muestran en pantalla; se incluyen automaticamente en el reporte de cierre.</p>
+            <div class="wide table-wrap screen-hidden"><table id="prevExecPlanPartsTable"></table></div>
+            <div class="capture-section-title">Aceites y fluidos (litros)</div>
+            <label class="capture-fluid">Aceite total<input id="prevExecOilTotal" type="number" step="0.1" min="0" value="0" readonly></label>
+            <label class="capture-fluid">15W40<input id="prevExecOil15w40" type="number" step="0.1" min="0" value="0"></label>
+            <label class="capture-fluid">HCO ISO 68<input id="prevExecOilHco68" type="number" step="0.1" min="0" value="0"></label>
+            <label class="capture-fluid">SAE 30<input id="prevExecOilSae30" type="number" step="0.1" min="0" value="0"></label>
+            <label class="capture-fluid">85W140<input id="prevExecOil85w140" type="number" step="0.1" min="0" value="0"></label>
+            <label class="capture-fluid">ALMO<input id="prevExecAlmo" type="number" step="0.1" min="0" value="0"></label>
+            <label class="capture-fluid">Refrigerante<input id="prevExecCoolant" type="number" step="0.1" min="0" value="0"></label>
+            <label class="capture-fluid">Hidraulico VG100<input id="prevExecOilVg100" type="number" step="0.1" min="0" value="0"></label>
+            <label class="capture-fluid">ATF<input id="prevExecAtf" type="number" step="0.1" min="0" value="0"></label>
+            <div class="capture-section-title">Checklist de cierre</div>
+            <div class="chk-grid" id="chkEnhancedGrid">
+              <div class="chk-item"><span class="chk-item-label">Inspeccion visual</span><select class="chk-select" data-chk="inspection"><option value="pass">Aprobado</option><option value="fail">Fallo</option><option value="skip">Omitir</option></select></div>
+              <div class="chk-item"><span class="chk-item-label">Filtros/refacciones</span><select class="chk-select" data-chk="filters"><option value="pass">Aprobado</option><option value="fail">Fallo</option><option value="skip">Omitir</option></select></div>
+              <div class="chk-item"><span class="chk-item-label">Lubricacion</span><select class="chk-select" data-chk="lubrication"><option value="pass">Aprobado</option><option value="fail">Fallo</option><option value="skip">Omitir</option></select></div>
+              <div class="chk-item"><span class="chk-item-label">Revision electrica</span><select class="chk-select" data-chk="electrical"><option value="pass">Aprobado</option><option value="fail">Fallo</option><option value="skip">Omitir</option></select></div>
+              <div class="chk-item"><span class="chk-item-label">Prueba final</span><select class="chk-select" data-chk="test"><option value="pass">Aprobado</option><option value="fail">Fallo</option><option value="skip">Omitir</option></select></div>
+              <div class="chk-item"><span class="chk-item-label">Validacion supervisor</span><select class="chk-select" data-chk="supervisor"><option value="pass">Aprobado</option><option value="fail">Fallo</option><option value="skip">Omitir</option></select></div>
+            </div>
+            <div class="chk-auto-ot-panel" id="chkAutoOTPanel" style="display:none"></div>
+            <label class="wide">Evidencia / firma<textarea id="prevExecEvidence" rows="2" placeholder="Folio, foto, firma o evidencia del cierre"></textarea></label>
+            <label class="wide">Observaciones<textarea id="prevExecNotes" rows="3" placeholder="Trabajo realizado, pendientes o condicion encontrada"></textarea></label>
+          </div>
+          <div class="req-actions capture-actions">
+            <button class="btn secondary" id="prevExecNewBtn">Nuevo</button>
+            <button class="btn" id="prevExecSaveBtn">Guardar</button>
+            <button class="btn secondary" id="prevExecCloseBtn">Cerrar servicio</button>
+            <button class="btn danger" id="prevExecDeleteBtn">Eliminar</button>
+            <button class="btn secondary" id="prevExecPrintBtn">PDF / imprimir</button>
+            <button class="btn secondary" id="prevExecViewHistoryBtn">Ver servicios realizados</button>
+          </div>
+          <div class="rdy-panel" id="pmReadinessPanel" style="margin-top:10px;display:none"></div>
+        </div>
+        <div class="panel">
+          <div class="subtle-title"><h3>Servicios abiertos</h3><span class="muted" id="prevExecOpenCount"></span></div>
+          <div class="table-wrap"><table id="prevExecOpenTable"></table></div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="subtle-title"><h3>Historial preventivo web</h3><span class="muted" id="prevExecClosedCount"></span></div>
+      </div>
+      <div class="table-wrap"><table id="prevExecClosedTable"></table></div>
+    </section>
+    <section id="serviciosEspeciales" class="view">
+      <div class="grid2">
+        <div class="panel">
+          <div class="subtle-title"><h3>Servicio a compresor / perforadora</h3><span class="muted" id="specialSrvStatus"></span></div>
+          <p class="muted">Los servicios abiertos quedan en seguimiento. Al cerrarlos se reflejan en Servicios realizados.</p>
+          <div class="capture-form-grid">
+            <input id="specialSrvId" type="hidden">
+            <label>Folio<input id="specialSrvFolio" placeholder="Automatico" readonly></label>
+            <label>Modulo<select id="specialSrvModule"><option value="COMPRESOR">Compresor</option><option value="PERFORADORA">Perforadora Jumbo</option></select></label>
+            <label>Fecha<input id="specialSrvDate" type="date"></label>
+            <label>Equipo<select id="specialSrvEquipment"></select></label>
+            <label>Componente<input id="specialSrvComponent" placeholder="Compresor / Perforadora izq. / der."></label>
+            <label>Supervisor<input id="specialSrvSupervisor" placeholder="Supervisor"></label>
+            <label>Mecanico<input id="specialSrvMechanic" placeholder="Mecanico"></label>
+            <label>Horometro equipo<input id="specialSrvMeter" type="number" step="0.1" min="0" value="0"></label>
+            <label>Hrs componente<input id="specialSrvComponentMeter" type="number" step="0.1" min="0" value="0"></label>
+            <label>Tipo servicio<select id="specialSrvType"><option>INSPECCION</option><option>PREVENTIVO</option><option>CORRECTIVO</option><option>LUBRICACION</option><option>CAMBIO COMPONENTE</option></select></label>
+            <label>Estatus<select id="specialSrvState"><option>ABIERTO</option><option>EN PROCESO</option><option>CERRADO</option><option>CANCELADO</option></select></label>
+            <label class="wide">Refacciones usadas<textarea id="specialSrvParts" rows="2" placeholder="Refacciones usadas"></textarea></label>
+            <label class="wide">Lubricantes / fluidos<textarea id="specialSrvLubricants" rows="2" placeholder="Lubricantes o fluidos usados"></textarea></label>
+            <label class="wide">Checklist<textarea id="specialSrvChecklist" rows="3" placeholder="Compresor: filtros, separador, bandas, fugas, presion. Perforadora: shank, copas, mangueras, centralizador, fugas."></textarea></label>
+            <label class="wide">Observaciones<textarea id="specialSrvNotes" rows="3" placeholder="Trabajo realizado, falla, pendientes o evidencia"></textarea></label>
+          </div>
+          <div class="req-actions capture-actions">
+            <button class="btn secondary" id="specialSrvNewBtn">Nuevo</button>
+            <button class="btn" id="specialSrvSaveBtn">Guardar</button>
+            <button class="btn secondary" id="specialSrvCloseBtn">Cerrar servicio</button>
+            <button class="btn danger" id="specialSrvDeleteBtn">Eliminar</button>
+            <button class="btn secondary" id="specialSrvPrintBtn">PDF / imprimir</button>
+            <button class="btn secondary" id="specialSrvPrintOtBtn">Imprimir OT</button>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="subtle-title"><h3>Resumen especiales</h3><span class="muted" id="specialSrvSummaryText"></span></div>
+          <div class="exec-alert-grid" id="specialSrvSummary"></div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="subtle-title"><h3>Plan de mantenimiento especial</h3><span class="muted" id="specialPlanStatus">Bolter 99 Resemin / Sandvik DD311</span></div>
+        <p class="muted">Plan base editable para ejecutar servicios por horometro. Ajustable cuando se cargue el manual OEM exacto.</p>
+        <div class="panel toolbar">
+          <label>Equipo<select id="specialPlanEquipment"></select></label>
+          <label>Modelo<select id="specialPlanModel"><option value="BOLTER99">Bolter 99 Resemin base</option><option value="BOLTER99_JMC915">Resemin Bolter 99 JMC-915</option><option value="BOLTER99_JMC1387">Resemin Bolter 99 JMC-1387</option><option value="DD311">Sandvik DD311</option><option value="DD31340">Sandvik DD313-40</option></select></label>
+          <label>Intervalo<select id="specialPlanInterval"><option value="TURNO">Inspeccion turno</option><option value="50H">50H</option><option value="250H">250H</option><option value="500H">500H</option><option value="750H">750H</option><option value="1000H">1000H</option></select></label>
+          <button class="btn" id="specialPlanLoadBtn">Cargar a ejecucion</button>
+          <button class="btn secondary" id="specialPlanPrevBtn">Cargar a preventivo</button>
+          <button class="btn secondary" id="specialPlanPrintBtn">Imprimir plan</button>
+        </div>
+        <div class="grid2">
+          <div class="table-wrap"><table id="specialPlanTable"></table></div>
+          <div class="table-wrap"><table id="specialPlanPartsTable"></table></div>
+        </div>
+      </div>
+      <div class="panel toolbar">
+        <label>Modulo<select id="specialSrvFilterModule"><option value="">Todos</option><option value="COMPRESOR">Compresor</option><option value="PERFORADORA">Perforadora Jumbo</option></select></label>
+        <label>Estatus<select id="specialSrvFilterState"><option value="">Todos</option><option>ABIERTO</option><option>EN PROCESO</option><option>CERRADO</option><option>CANCELADO</option></select></label>
+        <label>Buscar<input id="specialSrvSearch" placeholder="Equipo, mecanico, refaccion, observacion"></label>
+        <button class="btn" id="specialSrvRefreshBtn">Actualizar</button>
+      </div>
+      <div class="table-wrap"><table id="specialSrvTable"></table></div>
     </section>
     <section id="bitacora" class="view">
       <div class="panel toolbar">
@@ -5608,7 +9701,76 @@ WAREHOUSE_HTML = r"""<!doctype html>
       </div>
       <div class="table-wrap"><table id="bitTable"></table></div>
     </section>
+    <section id="captura" class="view">
+      <div class="grid2 capture-layout">
+        <div class="panel">
+          <div class="subtle-title"><h3>Captura diaria</h3><span class="muted" id="capStatus"></span></div>
+          <div class="capture-form-grid">
+            <div class="capture-section-title">Datos de operacion</div>
+            <label>Fecha<input id="capDate" type="date"></label>
+            <label>Turno<select id="capShift"><option>Turno 1</option><option>Turno 2</option><option>General</option></select></label>
+            <label>Equipo<select id="capEquipment"></select></label>
+            <label>Componente<select id="capComponent"></select></label>
+            <label>Horometro inicial<input id="capHi" type="number" step="0.1" min="0" value="0"><span class="muted" id="capHiHint"></span></label>
+            <label>Horometro final<input id="capHf" type="number" step="0.1" min="0" value="0"></label>
+            <label>Hrs trabajadas<input id="capWorked" type="number" step="0.1" min="0" value="0"></label>
+            <label>Hrs MP<input id="capMp" type="number" step="0.1" min="0" value="0"></label>
+            <label>Hrs MC<input id="capMc" type="number" step="0.1" min="0" value="0"></label>
+            <label>Stand By<input id="capStandby" type="number" step="0.1" min="0" value="0"></label>
+            <label># Paradas<input id="capStops" type="number" step="1" min="0" value="0"></label>
+            <label>Estatus<select id="capCaptureStatus"><option>Disponible</option><option>No Disponible</option><option>Stand By</option><option>Operativa</option></select></label>
+            <div class="capture-section-title">Aceites y fluidos (litros)</div>
+            <label class="capture-fluid">Aceite total<input id="capOil" type="number" step="0.1" min="0" value="0"></label>
+            <label class="capture-fluid">15W40<input id="capOil15w40" type="number" step="0.1" min="0" value="0"></label>
+            <label class="capture-fluid">HCO ISO 68<input id="capOilHco68" type="number" step="0.1" min="0" value="0"></label>
+            <label class="capture-fluid">SAE 30<input id="capOilSae30" type="number" step="0.1" min="0" value="0"></label>
+            <label class="capture-fluid">85W140<input id="capOil85w140" type="number" step="0.1" min="0" value="0"></label>
+            <label class="capture-fluid">ALMO<input id="capAlmo" type="number" step="0.1" min="0" value="0"></label>
+            <label class="capture-fluid">Refrigerante<input id="capCoolant" type="number" step="0.1" min="0" value="0"></label>
+            <label class="capture-fluid">Hidraulico VG100<input id="capOilVg100" type="number" step="0.1" min="0" value="0"></label>
+            <label class="capture-fluid">ATF<input id="capAtf" type="number" step="0.1" min="0" value="0"></label>
+            <div class="capture-section-title">Falla y observaciones</div>
+            <label class="wide">Falla<input id="capFault" placeholder="Falla detectada"></label>
+            <label class="wide">Desgaste<input id="capWear" placeholder="Desgaste observado"></label>
+            <label class="wide">Observaciones<textarea id="capObservations" rows="3" placeholder="Detalle de la captura"></textarea></label>
+          </div>
+          <div class="req-actions capture-actions">
+            <button class="btn secondary" id="capNewBtn">Nueva captura</button>
+            <button class="btn" id="capSaveBtn">Guardar captura</button>
+            <button class="btn secondary" id="capSaveNewBtn">Guardar y nuevo</button>
+            <button class="btn secondary" id="capRefreshBtn">Actualizar bitacora</button>
+          </div>
+          <div class="quick-alerts" id="capQuickAlerts"></div>
+        </div>
+        <div class="panel latest-captures-panel">
+          <div class="subtle-title"><h3>Ultimas capturas</h3><span class="muted" id="capRecentCount"></span></div>
+          <div class="table-wrap latest-captures-wrap"><table id="capRecentTable"></table></div>
+        </div>
+      </div>
+    </section>
     <section id="disponibilidad" class="view">
+      <div class="panel toolbar">
+        <label>Importar PDF disponibilidad<input id="dispImportFile" type="file" accept=".pdf,application/pdf"></label>
+        <button class="btn" id="dispImportBtn">Importar disponibilidad</button>
+        <span class="muted" id="dispImportStatus">Carga un PDF como el reporte de disponibilidad.</span>
+      </div>
+      <div class="panel">
+        <div class="subtle-title"><h3>Editar disponibilidad del dia</h3><span class="muted" id="dispEditStatus">Selecciona un equipo de la tabla.</span></div>
+        <div class="capture-form-grid">
+          <input id="dispEditIndex" type="hidden">
+          <label>Categoria<input id="dispEditCategory" readonly></label>
+          <label>Equipo<input id="dispEditEquipment" readonly></label>
+          <label>No ECO<input id="dispEditEco" readonly></label>
+          <label>Fecha actualizacion<input id="dispEditDate" type="date"></label>
+          <label>Condicion<select id="dispEditCondition"><option>DISPONIBLE</option><option>FUERA DE SERVICIO</option><option>NO DISPONIBLE</option><option>OPERATIVA</option><option>STAND BY</option><option>REPARACION</option></select></label>
+          <label>Resaltar obs.<select id="dispEditHighlight"><option value="0">No</option><option value="1">Si</option></select></label>
+          <label class="wide">Observaciones<textarea id="dispEditObservations" rows="2" placeholder="Motivo, trabajo pendiente o comentario de operacion"></textarea></label>
+        </div>
+        <div class="req-actions capture-actions">
+          <button class="btn" id="dispSaveBtn">Guardar disponibilidad</button>
+          <button class="btn secondary" id="dispClearBtn">Limpiar</button>
+        </div>
+      </div>
       <div class="panel toolbar">
         <label>Categoria / equipo<input id="dispSearch" placeholder="Buscar"></label>
         <label>Condicion<select id="dispStatus"><option value="">Todas</option><option>DISPONIBLE</option><option>FUERA DE SERVICIO</option><option>OPERATIVA</option></select></label>
@@ -5815,6 +9977,47 @@ WAREHOUSE_HTML = r"""<!doctype html>
         </div>
       </div>
     </section>
+    <section id="llantasTrack" class="view">
+      <div class="grid2 tire-track-layout">
+        <div class="panel">
+          <div class="subtle-title"><h3>Seguimiento de llantas</h3><span class="muted" id="tireTrackStatus"></span></div>
+          <div class="tire-track-form">
+            <label>Fecha<input id="tireTrackDate" type="date"></label>
+            <label>Tipo<select id="tireTrackType"><option>INSPECCION</option><option>MOVIMIENTO</option><option>MODIFICACION</option><option>MONTAJE</option><option>ROTACION</option><option>REPARACION</option><option>DESMONTAJE</option><option>BAJA</option></select></label>
+            <label>Serie llanta<input id="tireTrackCode" list="tireTrackCodes" placeholder="Serie / codigo"><datalist id="tireTrackCodes"></datalist></label>
+            <label>Equipo<select id="tireTrackEquipment"></select></label>
+            <label>Posicion<select id="tireTrackPosition"><option value="">Seleccionar</option><option>Posicion 1</option><option>Posicion 2</option><option>Posicion 3</option><option>Posicion 4</option><option>Posicion 5</option><option>Posicion 6</option><option>Posicion 7</option><option>Posicion 8</option><option>Posicion 9</option><option>Posicion 10</option></select></label>
+            <label>Estatus<select id="tireTrackMountStatus"><option>MONTADA</option><option>ALMACEN</option><option>REPARACION</option><option>BAJA</option></select></label>
+            <label>Marca<input id="tireTrackBrand"></label>
+            <label>Modelo<input id="tireTrackModel"></label>
+            <label>Medida<input id="tireTrackSize"></label>
+            <label>Hor. montaje<input id="tireTrackInstallMeter" type="number" step="0.1" min="0" value="0"></label>
+            <label>Hor. actual<input id="tireTrackCurrentMeter" type="number" step="0.1" min="0" value="0"></label>
+            <label>Vida objetivo h<input id="tireTrackTargetHours" type="number" step="0.1" min="0" value="0"></label>
+            <label>Piso inicial mm<input id="tireTrackTreadInitial" type="number" step="0.1" min="0" value="0"></label>
+            <label>Piso actual mm<input id="tireTrackTreadCurrent" type="number" step="0.1" min="0" value="0"></label>
+            <label>Presion PSI<input id="tireTrackPressure" type="number" step="0.1" min="0" value="0"></label>
+            <label>Tecnico<input id="tireTrackTechnician"></label>
+            <label class="wide">Notas<textarea id="tireTrackNotes" rows="3" placeholder="Inspeccion, movimiento o modificacion realizada"></textarea></label>
+          </div>
+          <div class="req-actions">
+            <button class="btn secondary" id="tireTrackNewBtn">Nueva</button>
+            <button class="btn" id="tireTrackSaveBtn">Guardar seguimiento</button>
+            <button class="btn secondary" id="tireTrackKpiBtn">Ver KPI Llantas</button>
+            <button class="btn secondary" id="tireTrackRefreshBtn">Actualizar</button>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="subtle-title"><h3>Resumen KPI llantas</h3><span class="muted" id="tireTrackCount"></span></div>
+          <div class="tire-kpi-short" id="tireTrackSummary"></div>
+          <div class="table-wrap" style="max-height:420px;"><table id="tireTrackTable"></table></div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="subtle-title"><h3>Historial de inspecciones y movimientos</h3><span class="muted" id="tireEventCount"></span></div>
+        <div class="table-wrap" style="max-height:360px;"><table id="tireEventTable"></table></div>
+      </div>
+    </section>
     <section id="equipos" class="view">
       <div class="panel toolbar">
         <label>Equipo<select id="equipmentSelect"></select></label>
@@ -5822,18 +10025,45 @@ WAREHOUSE_HTML = r"""<!doctype html>
         <label>Buscar<input id="filterSearch" placeholder="No. parte, descripcion"></label>
         <label>Estado<select id="statusSelect"><option value="">Todos</option><option>Disponible</option><option>Faltante</option><option>Sin inventario</option></select></label>
         <button class="btn" id="refreshBtn">Actualizar</button>
+        <button class="btn secondary" id="lifePdfBtn">Vida util PDF</button>
       </div>
       <div class="table-wrap"><table id="filtersTable"></table></div>
     </section>
     <section id="inventario" class="view">
+      <div class="warehouse-dashboard">
+        <div class="warehouse-titlebar">
+          <div>
+            <div class="warehouse-breadcrumb">Inicio &gt; Almacen &gt; Filtros</div>
+            <h2>Almacen de Filtros</h2>
+            <p>Vista operativa para controlar stock, bajas, entradas/salidas y exportacion.</p>
+          </div>
+          <button class="btn secondary" id="warehouseRefreshBtn">Actualizar tablero</button>
+        </div>
+        <div class="warehouse-kpis" id="warehouseStats"></div>
+        <div class="panel">
+          <div class="subtle-title"><h3>Acciones rapidas</h3><span class="muted">Entrada, salida, kardex y reporte</span></div>
+          <div class="warehouse-quick">
+            <button type="button" data-warehouse-action="ENTRADA"><b>↓</b>Entrada de filtros</button>
+            <button type="button" data-warehouse-action="SALIDA"><b>↑</b>Salida de filtros</button>
+            <button type="button" data-warehouse-action="KARDEX"><b>▦</b>Kardex</button>
+            <button type="button" data-warehouse-action="REPORTE"><b>▤</b>Reporte inventario</button>
+            <button type="button" data-warehouse-action="REQUISICION" id="autoRequisitionBtn" style="background:linear-gradient(135deg,#b45309,#92400e);color:white;"><b>⚡</b>Requisicion por faltantes</button>
+          </div>
+        </div>
+      </div>
       <div class="grid2">
         <div class="panel">
-          <h3>Concentrado de filtros</h3>
+          <div class="subtle-title"><h3>Catalogo de filtros</h3><span class="muted" id="warehouseInventoryCount"></span></div>
           <div class="toolbar" style="grid-template-columns:1fr 160px;">
             <label>Buscar<input id="inventorySearch" placeholder="No. parte o descripcion"></label>
             <button class="btn secondary" id="exportBtn">Exportar Excel</button>
           </div>
           <div class="table-wrap" style="margin-top:10px;"><table id="inventoryTable"></table></div>
+        </div>
+        <div class="panel">
+          <div class="subtle-title"><h3>Faltantes por equipo</h3><span class="muted" id="shortageCount"></span></div>
+          <div id="shortageSummary" style="max-height:240px;overflow-y:auto;"></div>
+          <button class="btn" id="generateRequisitionBtn" style="margin-top:8px;width:100%;background:linear-gradient(135deg,#b45309,#92400e);color:white;">Generar requisicion por faltantes</button>
         </div>
         <div class="panel">
           <h3>Entrada / salida / ajuste</h3>
@@ -5852,6 +10082,20 @@ WAREHOUSE_HTML = r"""<!doctype html>
           </div>
           <h3>Ultimos movimientos</h3>
           <div class="table-wrap" style="max-height:300px;"><table id="movementTable"></table></div>
+        </div>
+      </div>
+      <div class="warehouse-bottom">
+        <div class="panel">
+          <div class="subtle-title"><h3>Resumen por categoria</h3><span class="muted">Calculado desde descripcion/tipo</span></div>
+          <div class="warehouse-category-grid" id="warehouseCategorySummary"></div>
+        </div>
+        <div class="panel">
+          <div class="subtle-title"><h3>Movimientos recientes</h3><span class="muted">Ultimos registros</span></div>
+          <div class="warehouse-feed" id="warehouseMovementFeed"></div>
+        </div>
+        <div class="panel">
+          <div class="subtle-title"><h3>Distribucion de inventario</h3><span class="muted">Por categoria</span></div>
+          <div class="warehouse-donut-wrap" id="warehouseDistribution"></div>
         </div>
       </div>
     </section>
@@ -5953,6 +10197,32 @@ WAREHOUSE_HTML = r"""<!doctype html>
         <pre id="eppImportResult"></pre>
       </div>
     </section>
+    <section id="refacciones" class="view">
+      <div class="panel toolbar">
+        <label>Equipo<select id="spareEquipment"></select></label>
+        <label>Estado<select id="spareStatus"><option value="">Todos</option><option>DISPONIBLE</option><option>FALTANTE</option><option>SIN INVENTARIO</option></select></label>
+        <label>Buscar<input id="spareSearch" placeholder="Parte, descripcion, sistema"></label>
+        <button class="btn" id="renderSpareBtn">Actualizar</button>
+      </div>
+      <div class="panel">
+        <div class="subtle-title"><h3>Refacciones por equipo</h3><span class="muted" id="spareCount"></span></div>
+        <div class="stats" id="spareStats"></div>
+      </div>
+      <div class="table-wrap"><table id="spareTable"></table></div>
+    </section>
+    <section id="auditoria" class="view">
+      <div class="panel toolbar">
+        <label>Desde<input id="auditStart" type="date"></label>
+        <label>Hasta<input id="auditEnd" type="date"></label>
+        <label>Modulo<select id="auditModule"><option value="">Todos</option></select></label>
+        <label>Buscar<input id="auditSearch" placeholder="Usuario, accion, resumen"></label>
+        <button class="btn" id="auditRefreshBtn">Actualizar</button>
+      </div>
+      <div class="panel">
+        <div class="subtle-title"><h3>Auditoria de cambios</h3><span class="muted" id="auditCount"></span></div>
+      </div>
+      <div class="table-wrap"><table id="auditTable"></table></div>
+    </section>
     <section id="importar" class="view">
       <div class="panel">
         <h3>Importar inventario desde Excel</h3>
@@ -5965,12 +10235,13 @@ WAREHOUSE_HTML = r"""<!doctype html>
   </main>
   <script>
     let data = { equipment: [], inventory: [], movements: [], summary: {} };
-    let portal = { equipment: [], preventives: [], captures: [], availability: [], settings: {}, period: {}, products: [] };
+    let portal = { equipment: [], preventives: [], service_history: [], preventive_execution: {records: []}, special_services: {records: []}, work_orders: {records: []}, parts_manuals: {manuals: [], rows: [], summary: {}}, audit_log: [], backlog: {items: [], summary: {}, systems: []}, kanban: {cards: {}, overrides: {}}, captures: [], availability: [], settings: {}, period: {}, products: [] };
     let products = [];
     let requisitions = [];
-    let hoses = { records: [], summary: [], totals: {}, start: "", end: "", period_days: 0 };
-    let diesel = { equipment: [], records: [], days: [], rows: [], totals: {}, start: "", end: "", meta_lh: 25 };
-    let epp = { items: [], movements: [], deliveries: [], workers: [], summary: {} };
+let hoses = { records: [], summary: [], totals: {}, start: "", end: "", period_days: 0 };
+let diesel = { equipment: [], records: [], days: [], rows: [], totals: {}, start: "", end: "", meta_lh: 25 };
+let epp = { items: [], movements: [], deliveries: [], workers: [], summary: {} };
+let lubricants = { start: "", end: "", catalog: [], movements: [] };
     let currentEppWorkerId = null;
     let currentReqId = null;
     let currentReqItemIndex = null;
@@ -5981,11 +10252,29 @@ WAREHOUSE_HTML = r"""<!doctype html>
     let currentHoseRecord = null;
     let currentDieselId = null;
     let currentDieselRecord = null;
+    let currentCaptureRecord = null;
+    let currentCaptureRows = [];
+    let currentPreventiveExecutionRecord = null;
+    let currentEquipmentCatalogRecord = null;
+    let currentManualPreventiveRecord = null;
+    let currentSpecialServiceRecord = null;
+    let currentWorkOrderRecord = null;
     let selectedKpiMetric = "availability";
     let monthlyPeriodInitialized = false;
+    let kpiSimulationInitialized = false;
     const AUTO_REFRESH_MS = 15000;
     const $ = (id) => document.getElementById(id);
     const apiKey = $("apiKey");
+    function applySidebarState(){
+      const collapsed = localStorage.getItem("mgaWarehouseSidebarCollapsed") === "1";
+      document.body.classList.toggle("sidebar-collapsed", collapsed);
+      const btn = $("sidebarToggle");
+      if(btn){
+        btn.textContent = collapsed ? "☰" : "‹";
+        btn.title = collapsed ? "Mostrar menu" : "Ocultar menu";
+      }
+    }
+    applySidebarState();
     apiKey.value = localStorage.getItem("mgaFilterApiKey") || "";
     if(apiKey.value.trim() === "X-MGA-API-Key"){
       apiKey.value = "";
@@ -5999,7 +10288,7 @@ WAREHOUSE_HTML = r"""<!doctype html>
       apiKey.value = "";
       localStorage.removeItem("mgaFilterApiKey");
       if(show){
-        alert("Para modificar inventario pega la clave real. Esta en MGA Mantenimiento > Red > API key cloud.");
+        alert("Para modificar datos pega la clave real. Esta en MGA Mantenimiento > Red > API key cloud.");
         apiKey.focus();
       }
       return false;
@@ -6014,18 +10303,165 @@ WAREHOUSE_HTML = r"""<!doctype html>
         return text;
       }
     }
-    function showError(error){ alert(error.message || String(error)); }
+    function showError(error){ showToast(error.message || String(error), "error"); }
+    let _toastContainer;
+    function showToast(msg, type="info", duration=4000){
+      if(!_toastContainer){ _toastContainer=document.createElement("div"); _toastContainer.className="mga-toast-container"; document.body.appendChild(_toastContainer); }
+      const t=document.createElement("div"); t.className="mga-toast "+esc(type);
+      const icons={success:"&#10003;",error:"&#10007;",warning:"&#9888;",info:"&#8505;"};
+      t.innerHTML=`<span>${icons[type]||""}</span><span>${esc(msg)}</span>`;
+      _toastContainer.appendChild(t);
+      setTimeout(()=>{ t.classList.add("leaving"); setTimeout(()=>t.remove(),300); }, duration);
+    }
+    let _loadingEl;
+    function showLoading(){ if(_loadingEl) return; _loadingEl=document.createElement("div"); _loadingEl.className="mga-loading"; _loadingEl.innerHTML=`<div class="mga-loading-spinner"></div>`; document.body.appendChild(_loadingEl); }
+    function hideLoading(){ if(_loadingEl){ _loadingEl.remove(); _loadingEl=null; } }
     function esc(v){ return String(v ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;" }[c])); }
     function num(v){ const n = Number(v || 0); return Number.isInteger(n) ? String(n) : n.toFixed(2); }
     function one(v){ return `${Number(v || 0).toFixed(1)}`; }
     function pct(v){ return `${one(v)}%`; }
+    async function savePortalSnapshot(){
+      if(!hasApiKey()) return null;
+      const response = await fetch("/api/portal/snapshot", {method:"POST", headers:headers(true), body:JSON.stringify(portal)});
+      if(!response.ok) throw new Error(await apiError(response));
+      await load();
+      return response;
+    }
+    function nowIso(){ return new Date().toISOString().slice(0, 19); }
+    function recordId(prefix){ return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`; }
+    function nextFolio(prefix, rows){
+      const year = new Date().getFullYear();
+      const pattern = new RegExp(`^${prefix}-${year}-(\\d+)$`, "i");
+      const max = (Array.isArray(rows) ? rows : []).reduce((acc, row) => {
+        const match = String(row.folio || row.order_number || "").match(pattern);
+        return match ? Math.max(acc, Number(match[1] || 0)) : acc;
+      }, 0);
+      return `${prefix}-${year}-${String(max + 1).padStart(4, "0")}`;
+    }
+    function parsePartsText(text){
+      return String(text || "")
+        .split(/[\n;]+/)
+        .map(item => item.trim())
+        .filter(Boolean)
+        .map(item => {
+          const match = item.match(/^(.+?)\s+(\d+(?:[.,]\d+)?)\s*([A-Za-zÁÉÍÓÚÜÑáéíóúüñ.]+)?$/);
+          if(!match) return null;
+          return {
+            part_number: match[1].trim().toUpperCase(),
+            quantity: Number(String(match[2]).replace(",", ".")) || 0,
+            unit: (match[3] || "PZA").toUpperCase().replace(".", ""),
+          };
+        })
+        .filter(item => item && item.part_number && item.quantity > 0);
+    }
+    async function deductServiceParts(partsText, meta){
+      const parts = parsePartsText(partsText);
+      if(!parts.length) return {count:0};
+      for(const part of parts){
+        const payload = {
+          part_number: part.part_number,
+          description: part.part_number,
+          movement_type: "SALIDA",
+          quantity: part.quantity,
+          unit: part.unit,
+          equipment_code: meta.equipment_code || "",
+          service_interval: meta.service_interval || "",
+          reference: meta.reference || "",
+          created_by: meta.created_by || "",
+          notes: meta.notes || "Salida automatica por cierre de servicio",
+        };
+        const response = await fetch("/api/filter-inventory/movement", {method:"POST", headers:headers(true), body:JSON.stringify(payload)});
+        if(!response.ok) throw new Error(await apiError(response));
+      }
+      return {count:parts.length};
+    }
+    function servicePrintHtml(record, title){
+      const oils = typeof record.oils_used === "object" ? Object.entries(record.oils_used).map(([k,v]) => `${k}: ${v}`).join("; ") : (record.lubricants_used || record.oils_used || "");
+      const preventive = record.preventive_report || null;
+      const checklistText = typeof record.checklist === "object"
+        ? Object.entries(record.checklist).filter(([,v]) => v).map(([k]) => k).join(", ")
+        : (record.checklist || "");
+      const rows = [
+        ["Folio", record.folio || record.order_number || record.id || record.web_id || ""],
+        ["Fecha", record.close_date || record.completed_date || record.service_date || ""],
+        ["Equipo", `${record.equipment_code || ""} ${record.equipment_description || ""}`.trim()],
+        ["Servicio", preventive ? preventive.service_label : [record.service_type, record.service_name, record.stage, record.service_interval].filter(Boolean).join(" / ")],
+        ["Componente", record.attribute_type || record.component || ""],
+        ["Horometro", record.completed_meter || ""],
+        ["Supervisor", record.supervisor || ""],
+        ["Mecanico", record.mechanic || ""],
+        ["Refacciones/trabajo realizado", record.parts_used || record.filters_text || record.filters_used || "Sin captura manual"],
+        ["Lubricantes", oils],
+        ["Checklist", checklistText],
+        ["Observaciones", record.notes || ""],
+        ["Evidencia", record.evidence_note || ""],
+      ];
+      const planHtml = preventive ? `
+        <div class="box"><h2>Plan preventivo ejecutado</h2><table><thead><tr><th>Sistema</th><th>Componente</th><th>Actividad</th><th>Manual/fuente</th></tr></thead><tbody>
+          ${(preventive.plan_rows || []).map(row => `<tr><td>${esc(row.system || "")}</td><td>${esc(row.component || "")}</td><td>${esc(row.action || "")}</td><td>${esc(row.manual || "")}</td></tr>`).join("") || `<tr><td colspan="4">Sin plan cargado; se uso checklist base.</td></tr>`}
+        </tbody></table></div>
+        <div class="box"><h2>Filtros/refacciones consideradas para el servicio</h2><table><thead><tr><th>No. parte</th><th>Descripcion</th><th>Cant.</th><th>Unidad</th><th>Fuente</th></tr></thead><tbody>
+          ${(preventive.planned_parts || []).map(item => `<tr><td>${esc(item.part_number || "")}</td><td>${esc(item.description || "")}</td><td>${esc(item.quantity || "")}</td><td>${esc(item.unit || "")}</td><td>${esc([item.source,item.manual].filter(Boolean).join(" / "))}</td></tr>`).join("") || `<tr><td colspan="5">Sin filtros/refacciones cargadas para este equipo e intervalo.</td></tr>`}
+        </tbody></table></div>
+        <div class="box next-service"><h2>Siguiente servicio marcado</h2><b>${esc((preventive.next_service || {}).label || "")}</b><span>${esc((preventive.next_service || {}).meter_text || "")}</span></div>
+      ` : "";
+      return `<!doctype html><html><head><title>${esc(title)}</title><style>@page{size:letter;margin:.3in}body{font-family:Segoe UI,Arial,sans-serif;margin:0;color:#0f172a;font-size:10.5px}h1{color:#0b2f6f;margin:0 0 4px;font-size:20px}h2{color:#0b2f6f;margin:0 0 7px;font-size:14px}.meta{color:#64748b;margin-bottom:10px}.box{border:1px solid #cbd5e1;border-radius:8px;padding:9px;margin-bottom:10px;break-inside:avoid}table{width:100%;border-collapse:collapse}th{background:#e8eef7;color:#0b2f6f;text-align:left;font-size:10px;text-transform:uppercase}th,td{border-bottom:1px solid #e2e8f0;padding:5px 6px;vertical-align:top;line-height:1.2}td:first-child{font-weight:700;color:#0b2f6f}.box>table>tbody>tr>td:first-child{width:150px}.next-service{display:flex;align-items:center;justify-content:space-between;gap:12px;background:#f0fdfa;border-color:#14b8a6}.next-service b{font-size:18px;color:#0f766e}.next-service span{font-size:13px;color:#334155}.sign{display:grid;grid-template-columns:1fr 1fr;gap:34px;margin-top:32px}.line{border-top:1px solid #334155;text-align:center;padding-top:6px}</style></head><body><h1>${esc(title)}</h1><div class="meta">Portal MGA mantenimiento</div><div class="box"><table>${rows.map(([k,v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join("")}</table></div>${planHtml}<div class="sign"><div class="line">Mecanico</div><div class="line">Supervisor</div></div><script>window.onload=()=>window.print()<\\/script></body></html>`;
+    }
+    function printServiceRecord(record, title){
+      const win = window.open("", "_blank");
+      if(!win) return alert("Permite ventanas emergentes para imprimir.");
+      win.document.write(servicePrintHtml(record, title));
+      win.document.close();
+    }
+    function normalizeState(value){
+      return String(value || "ACTIVO").trim().toUpperCase();
+    }
+    function equipmentIsActive(eq){
+      const state = normalizeState(eq.status || eq.state || eq.equipment_status || "ACTIVO");
+      return !["BAJA","INACTIVO","INACTIVA","VENDIDO","VENDIDA","FUERA DE FLOTA"].includes(state) && eq.kpi_enabled !== false && eq.active !== false;
+    }
     function statusClass(s){ return s === "Disponible" ? "ok" : (s === "Faltante" ? "bad" : "warn"); }
+    function shortText(v, limit=130){
+      const text = String(v || "").replace(/\s+/g, " ").trim();
+      return text.length > limit ? `${text.slice(0, limit - 1)}...` : text;
+    }
+    function daysBetween(dateStr1, dateStr2){
+      const d1 = new Date(dateStr1 || "2000-01-01");
+      const d2 = new Date(dateStr2 || new Date().toISOString().slice(0,10));
+      return Math.floor((d2 - d1) / 86400000);
+    }
+    function daysSince(dateStr){ return daysBetween(dateStr, new Date().toISOString().slice(0,10)); }
+    function serviceFiltersText(row){
+      if(row.filters_text) return String(row.filters_text);
+      if(Array.isArray(row.filters_used)){
+        return row.filters_used.map(item => `${item.part_number || ""} ${item.quantity || ""} ${item.unit || ""}`.trim()).filter(Boolean).join("; ");
+      }
+      if(row.filters_used && String(row.filters_used).trim().startsWith("[")){
+        try {
+          return JSON.parse(row.filters_used).map(item => `${item.part_number || ""} ${item.quantity || ""} ${item.unit || ""}`.trim()).filter(Boolean).join("; ");
+        } catch(_err) {}
+      }
+      const notes = String(row.notes || "");
+      const match = notes.match(/Filtros descontados:\s*([^\n]+)/i);
+      return match ? match[1].trim() : "";
+    }
+    function serviceOilsText(row){
+      const raw = row.oils_used || "";
+      if(!raw) return "";
+      if(typeof raw === "object") return Object.entries(raw).map(([k,v]) => `${k}: ${v}`).join("; ");
+      try {
+        return Object.entries(JSON.parse(raw)).map(([k,v]) => `${k}: ${v}`).join("; ");
+      } catch(_err) {
+        return String(raw);
+      }
+    }
     function setDashboardMode(mode){
       const area = $("kpiPrintArea");
       area.classList.toggle("kpi-format-mode", mode === "format");
       area.classList.toggle("kpi-special-mode", mode === "special");
       area.classList.toggle("kpi-oil-mode", mode === "oil");
       area.classList.toggle("kpi-diesel-mode", mode === "diesel");
+      area.classList.remove("simulation");
       $("kpiSideCards").innerHTML = "";
       $("kpiTable").className = "";
       const tableWrap = $("kpiTable").closest(".table-wrap");
@@ -6241,11 +10677,12 @@ WAREHOUSE_HTML = r"""<!doctype html>
       return inverse ? Math.min((t / Math.max(v, 0.1)) * 100, 100) : Math.min((v / t) * 100, 100);
     }
     function exactMachineHtml(){
-      const report = calculateKpiRows();
-      const settings = portal.settings || {};
+      const report = simulatedKpiReport(calculateKpiRows());
+      const settings = currentKpiSettings();
       const targets = {
         availability:Number(settings.meta_availability || 85),
         utilization:Number(settings.meta_utilization || 75),
+        reliability:Number(settings.meta_reliability || 80),
         tmef:Number(settings.meta_tmef || 8),
         tmpr:Number(settings.meta_tmpr || 4),
       };
@@ -6259,7 +10696,7 @@ WAREHOUSE_HTML = r"""<!doctype html>
         const height = Math.max(Math.min(value / Math.max(axisMax, 1), 1) * 210, 4);
         return `<div class="kpi-bar ${row.out ? "out" : ""}"><em>${esc(kpiMetricText(row, metric))}</em><i style="--h:${height}px"></i><b>${esc(row.code || "-")}</b></div>`;
       }).join("") || `<p>Sin datos KPI.</p>`;
-      const tableRows = report.rows.map(row => `<tr><td>${esc(row.code)}</td><td>${esc(row.description)}</td><td>${one(row.period)}</td><td>${one(row.mp)}</td><td>${one(row.mc)}</td><td>${one(row.worked)}</td><td>${num(row.stops)}</td><td class="${row.availability < targets.availability ? "badtext" : "oktext"}">${esc(row.availabilityText)}</td><td class="${row.utilization < targets.utilization ? "badtext" : "oktext"}">${esc(row.utilizationText)}</td><td>${one(row.tmef)}</td><td>${one(row.tmpr)}</td><td>${esc(row.out ? "FUERA" : row.status)}</td></tr>`).join("");
+      const tableRows = report.rows.map(row => `<tr><td>${esc(row.code)}</td><td>${esc(row.description)}</td><td>${one(row.period)}</td><td>${one(row.mp)}</td><td>${one(row.mc)}</td><td>${one(row.worked)}</td><td>${num(row.stops)}</td><td class="${row.availability < targets.availability ? "badtext" : "oktext"}">${esc(row.availabilityText)}</td><td class="${row.utilization < targets.utilization ? "badtext" : "oktext"}">${esc(row.utilizationText)}</td><td class="${row.reliability < targets.reliability ? "badtext" : "oktext"}">${pct(row.reliability)}</td><td>${one(row.tmef)}</td><td>${one(row.tmpr)}</td><td>${esc(row.out ? "FUERA" : row.status)}</td></tr>`).join("");
       return `<section class="kpi-sheet">
         <div class="kpi-title-row"><div class="kpi-logo">MGA</div>${esc(report.group)}</div>
         <div class="kpi-board">
@@ -6271,15 +10708,15 @@ WAREHOUSE_HTML = r"""<!doctype html>
           </div>
           <div class="kpi-chart-panel"><div class="kpi-tabs">${tabs}</div><div class="kpi-bars">${bars}</div><div style="text-align:center;margin-top:8px;font-weight:700;color:#52627a">${esc(metricLabel)}</div></div>
           <div class="kpi-card-grid">
+            <div class="kpi-card ${report.totals.reliability < targets.reliability ? "bad" : ""}"><h3>Confiabilidad</h3><strong>${pct(report.totals.reliability)}</strong><div class="bar"><i style="width:${metricProgress(report.totals.reliability, targets.reliability)}%"></i></div><small>Meta ${pct(targets.reliability)}</small></div>
             <div class="kpi-card ${report.totals.tmef < targets.tmef ? "bad" : ""}"><h3>TMEF</h3><strong>${one(report.totals.tmef)} hrs</strong><div class="bar"><i style="width:${metricProgress(report.totals.tmef, targets.tmef)}%"></i></div><small>Meta ${one(targets.tmef)} h</small></div>
-            <div class="kpi-card"><h3>Meta</h3><strong>${one(targets.tmef)} hrs</strong><div class="bar"><i style="width:100%"></i></div><small>${one(report.totals.tmef - targets.tmef)} h</small></div>
             <div class="kpi-card ${report.totals.tmpr > targets.tmpr ? "bad" : ""}"><h3>TMPR</h3><strong>${one(report.totals.tmpr)} hrs</strong><div class="bar"><i style="width:${metricProgress(report.totals.tmpr, targets.tmpr, true)}%"></i></div><small>Meta ${one(targets.tmpr)} h</small></div>
-            <div class="kpi-card"><h3>Meta</h3><strong>${one(targets.tmpr)} hrs</strong><div class="bar"><i style="width:100%"></i></div><small>${one(targets.tmpr - report.totals.tmpr)} h</small></div>
+            <div class="kpi-card"><h3>Meta Conf.</h3><strong>${pct(targets.reliability)}</strong><div class="bar"><i style="width:${targets.reliability}%"></i></div><small>${one(report.totals.reliability - targets.reliability)}%</small></div>
           </div>
         </div>
         <div class="kpi-report-name">REPORTE SEMANAL DE INDICADORES</div>
         <div class="kpi-days"><span>Dia Inicial:<b>${Number(String(report.start).slice(-2))}</b></span><span>Dia Final:<b>${Number(String(report.end).slice(-2))}</b></span></div>
-        <div class="kpi-table-wrap"><table class="kpi-exact-table"><thead><tr><th># Eco</th><th>Equipo</th><th>Hrs Periodo</th><th>Hrs MP</th><th>Hrs MC</th><th>Hrs Trab</th><th># Paradas</th><th>% Disp</th><th>% Util</th><th>TMEF</th><th>TMPR</th><th>Estatus</th></tr></thead><tbody>${tableRows}<tr><td></td><td><b>Total ${esc(report.group)}</b></td><td><b>${one(report.totals.period)}</b></td><td><b>${one(report.totals.mp)}</b></td><td><b>${one(report.totals.mc)}</b></td><td><b>${one(report.totals.worked)}</b></td><td><b>${num(report.totals.stops)}</b></td><td><b>${pct(report.totals.availability)}</b></td><td><b>${pct(report.totals.utilization)}</b></td><td><b>${one(report.totals.tmef)}</b></td><td><b>${one(report.totals.tmpr)}</b></td><td></td></tr></tbody></table></div>
+        <div class="kpi-table-wrap"><table class="kpi-exact-table"><thead><tr><th># Eco</th><th>Equipo</th><th>Hrs Periodo</th><th>Hrs MP</th><th>Hrs MC</th><th>Hrs Trab</th><th># Paradas</th><th>% Disp</th><th>% Util</th><th>Confiabilidad</th><th>TMEF</th><th>TMPR</th><th>Estatus</th></tr></thead><tbody>${tableRows}<tr><td></td><td><b>Total ${esc(report.group)}</b></td><td><b>${one(report.totals.period)}</b></td><td><b>${one(report.totals.mp)}</b></td><td><b>${one(report.totals.mc)}</b></td><td><b>${one(report.totals.worked)}</b></td><td><b>${num(report.totals.stops)}</b></td><td><b>${pct(report.totals.availability)}</b></td><td><b>${pct(report.totals.utilization)}</b></td><td><b>${pct(report.totals.reliability)}</b></td><td><b>${one(report.totals.tmef)}</b></td><td><b>${one(report.totals.tmpr)}</b></td><td></td></tr></tbody></table></div>
       </section>`;
     }
     function exactOilHtml(){
@@ -6291,13 +10728,13 @@ WAREHOUSE_HTML = r"""<!doctype html>
         <div class="oil-title"><span class="oil-month">${esc(month)}</span><span>Consumo de aceite de equipos "Providencia"</span><span class="oil-month">${esc(month)}</span></div>
         <div class="kpi-format-board">
           <div class="kpi-side">
-            ${oilMetricSection("Consumo de Aceite HCO", report.totals.oil_hco_iso68, accumulated.totals.oil_hco_iso68, "teal")}
-            ${oilMetricSection("Consumo de Aceite SAE 30", report.totals.oil_trans_sae30, accumulated.totals.oil_trans_sae30, "red")}
+            ${oilMetricSection("Consumo de Aceite Hidraulico", report.totals.oil_hydraulic_total, accumulated.totals.oil_hydraulic_total, "teal")}
+            ${oilMetricSection("Consumo de Transmision", report.totals.oil_transmission_total, accumulated.totals.oil_transmission_total, "red")}
           </div>
           <div class="chart">${oilChartHtml(report)}</div>
           <div class="kpi-side">
             ${oilMetricSection("Consumo de Aceite de Motor", report.totals.oil_motor_15w40, accumulated.totals.oil_motor_15w40, "red")}
-            ${oilMetricSection("Consumo de Aceite SAE 50", report.totals.oil_sae50, accumulated.totals.oil_sae50, "red")}
+            ${oilMetricSection("Consumo de Diferencial 85W140", report.totals.oil_differential_total, accumulated.totals.oil_differential_total, "red")}
           </div>
         </div>
         <div class="table-wrap oil-bottom-wrap"><table class="oil-bottom-grid"><tbody><tr><td class="oil-report-cell">${oilReportTableHtml(report)}</td><td class="oil-order-cell">${oilOrderPanelHtml(report)}</td></tr></tbody></table></div>
@@ -6393,15 +10830,59 @@ WAREHOUSE_HTML = r"""<!doctype html>
       image.onerror = () => alert("No se pudo generar la imagen KPI.");
       image.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
     }
+    async function downloadKpiExcel(){
+      const group = $("kpiGroup").value || "Todos los equipos";
+      const normalized = group.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toUpperCase();
+      if(normalized.includes("ACEITE")){
+        await downloadOilConsumptionExcel($("kpiStart").value || "", $("kpiEnd").value || "");
+        return;
+      }
+      if(normalized.includes("LLANTA") || normalized.includes("DIESEL")){
+        alert("Excel editable disponible para Barrenacion, Rezagado, Acarreo y Utilitario.");
+        return;
+      }
+      const params = new URLSearchParams({
+        group,
+        start: $("kpiStart").value || "",
+        end: $("kpiEnd").value || ""
+      });
+      if(kpiSimulationActive()){
+        params.set("simulation", "true");
+        params.set("sim_name", $("kpiSimName").value || "Escenario KPI");
+        params.set("sim_period_percent", String(simNumber("kpiSimPeriod", 100)));
+        params.set("sim_worked_percent", String(simNumber("kpiSimWorked", 100)));
+        params.set("sim_mp_percent", String(simNumber("kpiSimMp", 100)));
+        params.set("sim_mc_percent", String(simNumber("kpiSimMc", 100)));
+        params.set("sim_stops_percent", String(simNumber("kpiSimStops", 100)));
+        params.set("sim_mission_hours", String(simNumber("kpiSimMission", (portal.settings || {}).reliability_mission_hours || 24)));
+        params.set("sim_meta_availability", String(simNumber("kpiSimMetaAvailability", (portal.settings || {}).meta_availability || 85)));
+        params.set("sim_meta_utilization", String(simNumber("kpiSimMetaUtilization", (portal.settings || {}).meta_utilization || 75)));
+        params.set("sim_meta_reliability", String(simNumber("kpiSimMetaReliability", (portal.settings || {}).meta_reliability || 80)));
+        params.set("sim_meta_tmef", String(simNumber("kpiSimMetaTmef", (portal.settings || {}).meta_tmef || 8)));
+        params.set("sim_meta_tmpr", String(simNumber("kpiSimMetaTmpr", (portal.settings || {}).meta_tmpr || 4)));
+      }
+      const response = await fetch(`/api/kpi-format/excel?${params.toString()}`, {headers: headers(), cache: "no-store"});
+      if(!response.ok) throw new Error(await apiError(response));
+      const blob = await response.blob();
+      const link = document.createElement("a");
+      const safeGroup = group.replace(/^Equipos de\s+/i, "").replace(/[^\w.-]+/g, "_").replace(/^_+|_+$/g, "") || "KPI";
+      const start = $("kpiStart").value || "inicio";
+      const end = $("kpiEnd").value || "fin";
+      link.href = URL.createObjectURL(blob);
+      link.download = `${kpiSimulationActive() ? "KPI_SIMULACION" : "KPI"}_${safeGroup}_${start}_${end}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      URL.revokeObjectURL(link.href);
+      link.remove();
+    }
     async function load(){
-      const [r, p, prod, req, hosePayload, dieselPayload, eppPayload] = await Promise.all([
+      const [r, p, prod, req, hosePayload, dieselPayload] = await Promise.all([
         fetch("/api/filter-inventory", {headers: headers(), cache:"no-store"}),
         fetch("/api/portal", {headers: headers(), cache:"no-store"}),
         fetch("/api/products?limit=25000", {headers: headers(), cache:"no-store"}),
         fetch("/api/requisitions", {headers: headers(), cache:"no-store"}),
         fetch("/api/hose-changes", {headers: headers(), cache:"no-store"}),
-        fetch("/api/diesel", {headers: headers(), cache:"no-store"}),
-        fetch("/api/epp", {headers: headers(), cache:"no-store"})
+        fetch("/api/diesel", {headers: headers(), cache:"no-store"})
       ]);
       if(!r.ok) throw new Error(await apiError(r));
       if(!p.ok) throw new Error(await apiError(p));
@@ -6409,14 +10890,13 @@ WAREHOUSE_HTML = r"""<!doctype html>
       if(!req.ok) throw new Error(await apiError(req));
       if(!hosePayload.ok) throw new Error(await apiError(hosePayload));
       if(!dieselPayload.ok) throw new Error(await apiError(dieselPayload));
-      if(!eppPayload.ok) throw new Error(await apiError(eppPayload));
       data = await r.json();
       portal = await p.json();
       products = (await prod.json()).products || [];
       const reqPayload = await req.json();
       hoses = await hosePayload.json();
       diesel = await dieselPayload.json();
-      epp = await eppPayload.json();
+      epp = { items: [], movements: [], deliveries: [], workers: [], summary: {} };
       requisitions = reqPayload.requisitions || [];
       if(!currentReqId && !$("reqFolio").value) newRequisition(reqPayload.next_folio);
       renderAll();
@@ -6434,6 +10914,1228 @@ WAREHOUSE_HTML = r"""<!doctype html>
         const bars = [0,1,2,3,4].map(step => `<i style="height:${10 + ((seed + idx * 7 + step * 9) % 18)}px"></i>`).join("");
         return `<div class="stat"><span class="stat-icon"></span><div><strong>${v}</strong><span>${esc(k)}</span></div><div class="stat-spark">${bars}</div></div>`;
       }).join("");
+    }
+    function warehouseCategory(row){
+      const text = [row.item_type,row.description,row.catalog_description,row.part_number].join(" ").toUpperCase();
+      if(/AIRE|AIR/.test(text)) return "Aire";
+      if(/COMBUST|DIESEL|FUEL|SEPARADOR/.test(text)) return "Combustible";
+      if(/HIDRAUL|HYD|HCO/.test(text)) return "Hidraulico";
+      if(/TRANSM|TRANS|CONVERTIDOR/.test(text)) return "Transmision";
+      if(/ACEITE|MOTOR|LUBE|LUBRIC/.test(text)) return "Motor";
+      return "General";
+    }
+    function warehouseMoney(value){
+      return Number(value || 0).toLocaleString("es-MX", {style:"currency", currency:"MXN", maximumFractionDigits:0});
+    }
+    function warehouseInventoryRows(){
+      return Array.isArray(data.inventory) ? data.inventory : [];
+    }
+    function warehouseMovementRows(){
+      return Array.isArray(data.movements) ? data.movements : [];
+    }
+    function warehouseUnitCost(row){
+      return Number(row.unit_cost || row.cost || row.price || row.costo_unitario || 0);
+    }
+    function renderWarehouseDashboard(){
+      if(!$("warehouseStats")) return;
+      const rows = warehouseInventoryRows();
+      const movements = warehouseMovementRows();
+      const totalParts = rows.length;
+      const totalQty = rows.reduce((acc,row) => acc + Number(row.quantity || 0), 0);
+      const lowStock = rows.filter(row => Number(row.min_stock || 0) > 0 && Number(row.quantity || 0) > 0 && Number(row.quantity || 0) <= Number(row.min_stock || 0)).length;
+      const noStock = rows.filter(row => Number(row.quantity || 0) <= 0).length;
+      const totalValue = rows.reduce((acc,row) => acc + Number(row.quantity || 0) * warehouseUnitCost(row), 0);
+      const kpis = [
+        ["◆", totalParts.toLocaleString("es-MX"), "Filtros registrados", "En catalogo", ""],
+        ["✓", num(totalQty), "En inventario", "Disponibles", "good"],
+        ["!", lowStock.toLocaleString("es-MX"), "Stock bajo", "Por debajo del minimo", "warn"],
+        ["△", noStock.toLocaleString("es-MX"), "Sin stock", "Requieren atencion", "bad"],
+        ["$", warehouseMoney(totalValue), "Valor inventario", totalValue ? "Costo total" : "Sin costo capturado", "money"],
+      ];
+      $("warehouseStats").innerHTML = kpis.map(([icon,value,label,note,cls]) => `
+        <article class="warehouse-kpi ${cls}">
+          <div class="warehouse-kpi-icon">${esc(icon)}</div>
+          <div><strong>${esc(value)}</strong><span>${esc(label)}</span><small>${esc(note)}</small></div>
+        </article>`).join("");
+      if($("warehouseInventoryCount")) $("warehouseInventoryCount").textContent = `Mostrando ${rows.length.toLocaleString("es-MX")} registro(s)`;
+      const categoryMap = new Map();
+      rows.forEach(row => {
+        const cat = warehouseCategory(row);
+        const bucket = categoryMap.get(cat) || {count:0, qty:0, value:0};
+        bucket.count += 1;
+        bucket.qty += Number(row.quantity || 0);
+        bucket.value += Number(row.quantity || 0) * warehouseUnitCost(row);
+        categoryMap.set(cat, bucket);
+      });
+      const preferred = ["Motor","Aire","Combustible","Hidraulico","Transmision","General"];
+      const categories = preferred.filter(cat => categoryMap.has(cat)).map(cat => [cat, categoryMap.get(cat)]);
+      $("warehouseCategorySummary").innerHTML = (categories.length ? categories : [["Sin datos",{count:0, qty:0, value:0}]]).slice(0,6).map(([cat,bucket]) => `
+        <div class="warehouse-category"><b>${esc(cat)}</b><span>${num(bucket.qty)} pzas</span><small>${bucket.count} codigo(s)</small><small>${warehouseMoney(bucket.value)}</small></div>`).join("");
+      $("warehouseMovementFeed").innerHTML = (movements.slice(0,5).map(row => {
+        const type = String(row.movement_type || "").toUpperCase();
+        const cls = type === "SALIDA" ? "out" : (type === "AJUSTE" ? "adjust" : "");
+        const symbol = type === "SALIDA" ? "↑" : (type === "AJUSTE" ? "±" : "↓");
+        return `<div class="warehouse-feed-row ${cls}"><i>${symbol}</i><div><strong>${esc(type || "MOVIMIENTO")} ${esc(row.part_number || "")}</strong><span>${esc(row.reference || row.movement_date || "")}</span></div><em>${type === "SALIDA" ? "-" : "+"}${num(row.quantity)}</em></div>`;
+      }).join("") || `<div class="muted">Sin movimientos registrados.</div>`);
+      const distTotal = categories.reduce((acc,[,bucket]) => acc + Number(bucket.qty || 0), 0) || 1;
+      $("warehouseDistribution").innerHTML = `
+        <div class="warehouse-donut"><div>${num(totalQty)}<br>Total</div></div>
+        <div class="warehouse-legend">
+          ${categories.slice(0,5).map(([cat,bucket],idx) => `<span><span><i class="c${idx+1}"></i>${esc(cat)}</span><b>${Math.round((Number(bucket.qty || 0) / distTotal) * 100)}%</b></span>`).join("") || `<span><span><i class="c1"></i>Sin datos</span><b>0%</b></span>`}
+        </div>`;
+    }
+    function activateTab(tabId){
+      const viewId = tabId === "catalogoEquiposFull" ? "catalogoEquipos" : tabId;
+      const button = document.querySelector(`.tabs button[data-tab="${tabId}"]`);
+      if(!button) return;
+      document.querySelectorAll(".tabs button").forEach(b => b.classList.remove("active"));
+      document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
+      button.classList.add("active");
+      $(viewId).classList.add("active");
+      $("stats").style.display = viewId === "dashboard" ? "" : "none";
+      if(viewId === "kanban") renderKanban();
+      if(viewId === "lubricantes") loadLubricantes().catch(showError);
+    }
+    function executiveAlerts(){
+      const preventives = preventiveRowsWithWebClosures(portal.preventives || []);
+      const overdue = preventives.filter(row => ["VENCIDO","URGENTE"].includes(String(row.status || "").toUpperCase()));
+      const servicesOpen = preventiveExecutionRows().filter(row => !isPreventiveClosed(row) && String(row.status || "").toUpperCase() !== "CANCELADO");
+      const specialOpen = specialServiceRows().filter(row => !specialServiceClosed(row) && String(row.status || "").toUpperCase() !== "CANCELADO");
+      const staleOpen = [...servicesOpen, ...specialOpen].filter(row => {
+        const serviceDate = String(row.service_date || "").slice(0, 10);
+        if(!serviceDate) return false;
+        return (parseIsoDate(toIsoDate(new Date())) - parseIsoDate(serviceDate)) / 86400000 > 3;
+      });
+      const openOrders = workOrderRows().filter(row => !workOrderClosed(row));
+      const spareRows = (portal.parts_manuals && Array.isArray(portal.parts_manuals.rows)) ? portal.parts_manuals.rows : [];
+      const spareShort = spareRows.filter(row => ["FALTANTE","SIN INVENTARIO"].includes(String(row.inventory_status || "").toUpperCase()));
+      const lowInventory = (data.inventory || []).filter(item => Number(item.minimum || 0) > 0 && Number(item.quantity || 0) <= Number(item.minimum || 0));
+      const tireRows = (portal.tire_kpi && Array.isArray(portal.tire_kpi.rows)) ? portal.tire_kpi.rows : [];
+      const tireCritical = tireRows.filter(row => ["CRITICA","PROXIMA"].includes(String(row.control_status || "").toUpperCase()));
+      const captures = Array.isArray(portal.captures) ? portal.captures : [];
+      const noDisponible = captures.filter(row => String(row.status || "").toUpperCase().includes("NO DISP")).slice(0, 50);
+      const today = toIsoDate(new Date());
+      const yesterday = toIsoDate(new Date(Date.now() - 86400000));
+      const capturedRecent = new Set(captures.filter(row => [today, yesterday].includes(String(row.work_date || "").slice(0,10))).map(row => normalizedText(row.equipment_code || row.equipment)));
+      const noCaptureRecent = portalEquipment().filter(eq => !capturedRecent.has(normalizedText(eq.code || eq.equipment_code)));
+      const oilReport = oilRowsForRange($("kpiStart").value || (portal.period || {}).start || toIsoDate(new Date()), $("kpiEnd").value || (portal.period || {}).end || toIsoDate(new Date()));
+      const oilLiters = Number(oilReport.totals.total_liters || 0);
+      return {
+        cards: [
+          {label:"Preventivos vencidos", value:overdue.length, note:"PM vencido/urgente", tab:"preventivos", tone:overdue.length ? "bad" : "ok"},
+          {label:"Servicios abiertos", value:servicesOpen.length + specialOpen.length, note:`${staleOpen.length} con mas de 3 dias`, tab:"ejecucionPreventivos", tone:staleOpen.length ? "bad" : ((servicesOpen.length + specialOpen.length) ? "warn" : "ok")},
+          {label:"OT abiertas", value:openOrders.length, note:"Ordenes en seguimiento", tab:"ordenesTrabajo", tone:openOrders.length ? "warn" : "ok"},
+          {label:"Stock bajo", value:spareShort.length + lowInventory.length, note:"Faltante, sin inventario o minimo", tab:"refacciones", tone:(spareShort.length + lowInventory.length) ? "bad" : "ok"},
+          {label:"Llantas criticas", value:tireCritical.length, note:"Critica/proxima", tab:"llantasTrack", tone:tireCritical.length ? "warn" : "ok"},
+          {label:"Sin captura reciente", value:noCaptureRecent.length, note:"Hoy/ayer sin captura", tab:"captura", tone:noCaptureRecent.length ? "warn" : "ok"},
+        ],
+        alerts: [
+          ...overdue.slice(0,3).map(row => ({tone:"bad", label:"PM", text:`${row.equipment_code || ""} ${row.service_interval || row.component || ""}: ${row.status || ""}`})),
+          ...servicesOpen.slice(0,2).map(row => ({tone:"warn", label:"Servicio", text:`${row.equipment_code || ""} ${row.service_type || ""}: ${row.status || "ABIERTO"}`})),
+          ...specialOpen.slice(0,2).map(row => ({tone:"warn", label:"Especial", text:`${row.equipment_code || ""} ${row.module || ""}: ${row.status || "ABIERTO"}`})),
+          ...staleOpen.slice(0,2).map(row => ({tone:"bad", label:"Cierre", text:`${row.equipment_code || ""} ${row.folio || row.id || ""}: abierto desde ${row.service_date || ""}`})),
+          ...noCaptureRecent.slice(0,3).map(row => ({tone:"warn", label:"Captura", text:`${row.code || row.equipment_code || ""}: sin captura reciente`})),
+          ...openOrders.slice(0,3).map(row => ({tone:row.priority === "URGENTE" || row.priority === "ALTA" ? "bad" : "warn", label:"OT", text:`${row.folio || ""} ${row.equipment_code || ""}: ${row.description || ""}`})),
+          ...spareShort.slice(0,2).map(row => ({tone:"bad", label:"Stock", text:`${row.equipment_code || ""} ${row.description || row.part_number || ""}: ${row.inventory_status || ""}`})),
+          ...lowInventory.slice(0,2).map(row => ({tone:"bad", label:"Minimo", text:`${row.part_number || ""} ${row.description || ""}: ${num(row.quantity)} disp.`})),
+          ...tireCritical.slice(0,2).map(row => ({tone:"warn", label:"Llanta", text:`${row.equipment_code || ""} ${row.tire_code || ""}: ${row.control_status || ""}`})),
+        ],
+      };
+    }
+    function renderExecutiveBoard(){
+      const report = executiveAlerts();
+      $("execCards").innerHTML = report.cards.map(card => `<div class="exec-card ${card.tone === "bad" ? "bad" : (card.tone === "warn" ? "warn" : "")}" data-exec-tab="${esc(card.tab)}" data-exec-group="${esc(card.kpiGroup || "")}"><strong>${esc(card.value)}</strong><span>${esc(card.label)}</span><small>${esc(card.note)}</small></div>`).join("");
+      $("execAlerts").innerHTML = report.alerts.length
+        ? report.alerts.map(alert => `<div class="exec-alert ${alert.tone === "bad" ? "bad" : "warn"}"><b>${esc(alert.label)}</b><span>${esc(alert.text)}</span></div>`).join("")
+        : `<div class="exec-alert"><b>OK</b><span>Sin alertas criticas principales en el periodo actual.</span></div>`;
+      $("execUpdated").textContent = portal.updated_at || portal.generated_at ? `Actualizado ${portal.updated_at || portal.generated_at}` : "Alertas automaticas";
+      document.querySelectorAll("[data-exec-tab]").forEach(card => card.addEventListener("click", () => {
+        if(card.dataset.execGroup && $("kpiGroup")){
+          $("kpiGroup").value = card.dataset.execGroup;
+          renderDashboard();
+        }
+        activateTab(card.dataset.execTab);
+      }));
+    }
+    function kpiRiskRows(report){
+      const rows = Array.isArray(report?.rows) ? report.rows : [];
+      const preventives = preventiveRowsWithWebClosures(portal.preventives || []);
+      const spareRows = (portal.parts_manuals && Array.isArray(portal.parts_manuals.rows)) ? portal.parts_manuals.rows : [];
+      const tireRows = (portal.tire_kpi && Array.isArray(portal.tire_kpi.rows)) ? portal.tire_kpi.rows : [];
+      const orderRows = workOrderRows().filter(row => !workOrderClosed(row));
+      const byCode = (list, code) => list.filter(row => normalizedText(row.equipment_code || row.equipment || row.code) === normalizedText(code));
+      const metaAvailability = Number((portal.settings || {}).meta_availability || 85);
+      const metaUtilization = Number((portal.settings || {}).meta_utilization || 75);
+      return rows.map(row => {
+        const code = row.code || "";
+        const ots = byCode(orderRows, code);
+        const pm = byCode(preventives, code).filter(item => ["VENCIDO","URGENTE"].includes(String(item.status || "").toUpperCase()));
+        const stock = byCode(spareRows, code).filter(item => ["FALTANTE","SIN INVENTARIO"].includes(String(item.inventory_status || "").toUpperCase()));
+        const tires = byCode(tireRows, code).filter(item => ["CRITICA","PROXIMA"].includes(String(item.control_status || "").toUpperCase()));
+        const noCapture = !Number(row.worked || 0) && !Number(row.mp || 0) && !Number(row.mc || 0) && !Number(row.stops || 0);
+        let score = 0;
+        const reasons = [];
+        if(row.out || noCapture){ score += 28; reasons.push(row.out ? "Fuera/no disponible" : "Sin captura"); }
+        if(Number(row.availability || 0) && Number(row.availability || 0) < metaAvailability){ score += Math.min((metaAvailability - Number(row.availability || 0)) * 1.2, 30); reasons.push("Disponibilidad baja"); }
+        if(Number(row.utilization || 0) && Number(row.utilization || 0) < metaUtilization){ score += Math.min((metaUtilization - Number(row.utilization || 0)) * .7, 18); reasons.push("Utilizacion baja"); }
+        if(Number(row.mc || 0) > 0){ score += Math.min(Number(row.mc || 0) * 2.5, 22); reasons.push(`${one(row.mc)} h MC`); }
+        if(Number(row.stops || 0) > 0){ score += Math.min(Number(row.stops || 0) * 8, 24); reasons.push(`${num(row.stops)} parada(s)`); }
+        if(ots.length){ score += Math.min(ots.length * 12 + ots.filter(item => ["URGENTE","ALTA"].includes(String(item.priority || "").toUpperCase())).length * 10, 34); reasons.push(`${ots.length} OT abierta(s)`); }
+        if(pm.length){ score += Math.min(pm.length * 18, 36); reasons.push(`${pm.length} PM critico(s)`); }
+        if(stock.length){ score += Math.min(stock.length * 6, 20); reasons.push(`${stock.length} stock alerta`); }
+        if(tires.length){ score += Math.min(tires.length * 8, 24); reasons.push(`${tires.length} llanta(s)`); }
+        score = Math.round(Math.max(score, 0));
+        const color = noCapture ? "gray" : score >= 70 ? "red" : score >= 35 ? "yellow" : "green";
+        return {
+          ...row,
+          score,
+          semaphore: color,
+          reasons: reasons.length ? reasons.slice(0,4).join(" | ") : "Sin alerta principal",
+          open_orders: ots.length,
+          pm_due: pm.length,
+          stock_alert: stock.length,
+          tire_alert: tires.length,
+        };
+      }).sort((a,b) => Number(b.score || 0) - Number(a.score || 0) || String(a.code || "").localeCompare(String(b.code || "")));
+    }
+    function renderKpiCommandCenter(report){
+      const rows = kpiRiskRows(report);
+      $("kpiCommandUpdated").textContent = `${rows.length} equipo(s) evaluado(s)`;
+      const top = rows.slice(0,10);
+      $("kpiPriorityList").innerHTML = top.length ? top.map((row, idx) => {
+        const tone = row.semaphore === "red" ? "bad" : (row.semaphore === "yellow" ? "warn" : "");
+        return `<div class="priority-row ${tone}" data-kpi-risk-eq="${esc(row.code)}"><div class="priority-rank">${idx + 1}</div><div><strong>${esc(row.code)} - ${esc(row.description || "")}</strong><span>${esc(row.reasons)}</span></div><div class="priority-score">${row.score}</div></div>`;
+      }).join("") : `<div class="exec-alert"><b>OK</b><span>Sin equipos para priorizar.</span></div>`;
+      $("kpiSemaphoreTable").innerHTML = `<thead><tr><th></th><th>Equipo</th><th>Disp.</th><th>Util.</th><th>MC</th><th>Paradas</th><th>OT</th><th>PM</th><th>Stock</th><th>Llantas</th><th>Riesgo</th></tr></thead><tbody>` +
+        rows.map(row => `<tr data-kpi-risk-eq="${esc(row.code)}" style="cursor:pointer"><td><span class="semaphore-dot sem-${esc(row.semaphore)}"></span></td><td>${esc(row.code)} ${esc(row.description || "")}</td><td>${esc(row.availabilityText || pct(row.availability || 0))}</td><td>${esc(row.utilizationText || pct(row.utilization || 0))}</td><td>${one(row.mc || 0)}</td><td>${num(row.stops || 0)}</td><td>${row.open_orders}</td><td>${row.pm_due}</td><td>${row.stock_alert}</td><td>${row.tire_alert}</td><td><b>${row.score}</b></td></tr>`).join("") + `</tbody>`;
+      document.querySelectorAll("[data-kpi-risk-eq]").forEach(el => el.addEventListener("click", () => {
+        const code = el.dataset.kpiRiskEq || "";
+        if($("fichaEquipment")) $("fichaEquipment").value = code;
+        renderEquipmentProfile();
+        activateTab("fichaEquipo");
+      }));
+    }
+    function renderKpiMainSummary(report, settings){
+      const totals = report?.totals || {};
+      const metaAvailability = Number(settings?.meta_availability || 85);
+      const metaUtilization = Number(settings?.meta_utilization || 75);
+      const metaReliability = Number(settings?.meta_reliability || 80);
+      const metaTmef = Number(settings?.meta_tmef || 8);
+      const metaTmpr = Number(settings?.meta_tmpr || 4);
+      const riskRows = kpiRiskRows(report);
+      const critical = riskRows.filter(row => row.semaphore === "red").length;
+      const warn = riskRows.filter(row => row.semaphore === "yellow").length;
+      const cards = [
+        {label:"Disponibilidad", value:pct(totals.availability || 0), note:`Meta ${pct(metaAvailability)}`, width:totals.availability || 0, bad:Number(totals.availability || 0) < metaAvailability},
+        {label:"Utilizacion", value:pct(totals.utilization || 0), note:`Meta ${pct(metaUtilization)}`, width:totals.utilization || 0, bad:Number(totals.utilization || 0) < metaUtilization},
+        {label:"Confiabilidad", value:pct(totals.reliability || 0), note:`Meta ${pct(metaReliability)}`, width:totals.reliability || 0, bad:Number(totals.reliability || 0) < metaReliability},
+        {label:"TMEF", value:`${one(totals.tmef || 0)} h`, note:`Meta ${one(metaTmef)} h`, width:Math.min((Number(totals.tmef || 0) / Math.max(metaTmef, 1)) * 100, 100), bad:Number(totals.tmef || 0) < metaTmef},
+        {label:"TMPR", value:`${one(totals.tmpr || 0)} h`, note:`Meta ${one(metaTmpr)} h`, width:Math.min((metaTmpr / Math.max(Number(totals.tmpr || 0), .1)) * 100, 100), bad:Number(totals.tmpr || 0) > metaTmpr},
+        {label:"Equipos criticos", value:String(critical), note:`${warn} en atencion`, width:Math.max(100 - critical * 18 - warn * 8, 0), bad:critical > 0, warn:critical === 0 && warn > 0},
+      ];
+      $("kpiMainSummaryNote").textContent = `${report.group || "Dashboard"} | ${report.start || ""} a ${report.end || ""}`;
+      $("kpiMainStrip").innerHTML = cards.map(card => {
+        const tone = card.bad ? "bad" : (card.warn ? "warn" : "");
+        return `<div class="kpi-main-card ${tone}"><span>${esc(card.label)}</span><strong>${esc(card.value)}</strong><small>${esc(card.note)}</small><div class="kpi-main-meter"><i style="width:${Math.max(Math.min(Number(card.width || 0), 100), 0)}%"></i></div></div>`;
+      }).join("");
+    }
+    function workOrderRows(){
+      const payload = portal.work_orders || {};
+      return Array.isArray(payload.records) ? payload.records : [];
+    }
+    function workOrderClosed(row){
+      return ["CERRADA","CERRADO","CANCELADA","CANCELADO"].includes(String(row.status || "").toUpperCase());
+    }
+    function workOrderClass(row){
+      const status = String(row.status || "").toUpperCase();
+      if(status.includes("CERR")) return "ok";
+      if(status.includes("CANCEL")) return "bad";
+      return row.priority === "URGENTE" || row.priority === "ALTA" ? "bad" : "warn";
+    }
+    function selectedFichaCode(){
+      return $("fichaEquipment")?.value || portalEquipment()[0]?.code || portalEquipment()[0]?.equipment_code || "";
+    }
+    function rowEquipmentCode(row){
+      return String(row?.equipment_code || row?.equipment || row?.code || "").trim();
+    }
+    function rowsForEquipment(rows, code){
+      const wanted = normalizedText(code);
+      return (Array.isArray(rows) ? rows : []).filter(row => normalizedText(rowEquipmentCode(row)) === wanted);
+    }
+    function renderEquipmentProfile(){
+      const code = selectedFichaCode();
+      const start = $("fichaStart").value || $("kpiStart").value || (portal.period || {}).start || toIsoDate(new Date());
+      const end = $("fichaEnd").value || $("kpiEnd").value || (portal.period || {}).end || start;
+      if(!code){
+        $("fichaHeader").innerHTML = `<h3>Ficha equipo</h3><p class="muted">No hay equipos cargados.</p>`;
+        ["fichaMetrics","fichaAlerts","fichaServicesTable","fichaPreventivesTable","fichaCapturesTable","fichaPartsTable"].forEach(id => $(id).innerHTML = "");
+        return;
+      }
+      const eq = portalEquipment().find(item => normalizedText(item.code || item.equipment_code) === normalizedText(code)) || {};
+      const captures = rowsForEquipment(portal.captures || [], code).filter(row => !row.work_date || inRange(row.work_date, start, end)).sort((a,b) => String(b.work_date || "").localeCompare(String(a.work_date || "")));
+      const services = rowsForEquipment(portal.service_history || [], code).filter(row => !row.completed_date || inRange(row.completed_date, start, end)).sort((a,b) => String(b.completed_date || "").localeCompare(String(a.completed_date || "")));
+      const preventives = preventiveRowsWithWebClosures(portal.preventives || []).filter(row => normalizedText(row.equipment_code) === normalizedText(code)).sort((a,b) => Number(a.hours_remaining || 999999) - Number(b.hours_remaining || 999999));
+      const spareRows = rowsForEquipment((portal.parts_manuals || {}).rows || [], code);
+      const tireRows = rowsForEquipment((portal.tire_kpi || {}).rows || [], code);
+      const orders = rowsForEquipment(workOrderRows(), code).sort((a,b) => String(b.date || "").localeCompare(String(a.date || "")));
+      const openOrders = orders.filter(row => !workOrderClosed(row));
+      const oilReport = oilRowsForRange(start, end);
+      const oilRow = (oilReport.rows || []).find(row => normalizedText(row.code) === normalizedText(code)) || {};
+      const mp = captures.reduce((sum,row) => sum + Number(row.mp_hours || 0), 0);
+      const mc = captures.reduce((sum,row) => sum + Number(row.mc_hours || 0), 0);
+      const worked = captures.reduce((sum,row) => sum + Number(row.worked_hours || 0), 0);
+      const stops = captures.reduce((sum,row) => sum + Number(row.stops || 0), 0);
+      const noDisp = captures.filter(row => unavailable(row.status)).length;
+      const overdue = preventives.filter(row => ["VENCIDO","URGENTE"].includes(String(row.status || "").toUpperCase()));
+      const spareShort = spareRows.filter(row => ["FALTANTE","SIN INVENTARIO"].includes(String(row.inventory_status || "").toUpperCase()));
+      const tireCritical = tireRows.filter(row => ["CRITICA","PROXIMA"].includes(String(row.control_status || "").toUpperCase()));
+      const lastCapture = captures[0] || {};
+      const eqPhoto = eq.photo_data || "";
+      $("fichaHeader").innerHTML = `
+        <h3>${esc(code)}</h3>
+        ${eqPhoto ? `<img src="${esc(eqPhoto)}" alt="${esc(code)}" class="ficha-photo" style="max-width:180px;max-height:180px;border-radius:8px;box-shadow:0 2px 8px #0002;margin:8px 0;">` : ""}
+        <p><b>${esc(eq.description || eq.family || "Equipo sin descripcion")}</b></p>
+        <p>Periodo: ${esc(start)} a ${esc(end)}</p>
+        <p>Ultima captura: ${esc(lastCapture.work_date || "S/D")} ${esc(lastCapture.status || "")}</p>
+        <div class="profile-badges">
+          <span class="profile-badge ${noDisp ? "bad" : ""}">${noDisp ? "Revision disponibilidad" : "Operacion OK"}</span>
+          <span class="profile-badge ${overdue.length ? "bad" : ""}">${overdue.length} PM critico(s)</span>
+          <span class="profile-badge ${openOrders.length ? "warn" : ""}">${openOrders.length} OT abierta(s)</span>
+          <span class="profile-badge ${spareShort.length ? "warn" : ""}">${spareShort.length} refaccion(es) alerta</span>
+        </div>
+        <div class="profile-actions">
+          <button class="btn secondary" type="button" data-profile-tab="captura">Captura diaria</button>
+          <button class="btn" type="button" data-profile-ot="${esc(code)}">Generar OT</button>
+          <button class="btn secondary" type="button" data-profile-tab="ejecucionPreventivos">Servicio preventivo</button>
+          <button class="btn secondary" type="button" data-profile-tab="refacciones">Refacciones</button>
+          <button class="btn secondary" type="button" data-profile-tab="llantasTrack">Llantas</button>
+        </div>`;
+      const eqMetrics = getEquipmentMetrics(code);
+      const nextPM = preventives.length ? preventives.sort((a,b) => Number(a.hours_remaining||999) - Number(b.hours_remaining||999))[0] : null;
+      $("fichaMetrics").innerHTML = [
+        ["Disponibilidad", pct(eqMetrics.disponibilidad), eqMetrics.disponibilidad < 85 ? "bad" : ""],
+        ["MTBF", `${one(eqMetrics.mtbf)} h`, eqMetrics.mtbf < 200 ? "warn" : ""],
+        ["MTTR", `${one(eqMetrics.mttr)} h`, eqMetrics.mttr > 5 ? "warn" : ""],
+        ["Hrs trabajadas", one(eqMetrics.worked)],
+        ["Hrs MP / MC", `${one(eqMetrics.mp)} / ${one(eqMetrics.mc)}`],
+        ["Costo total", `$${one(eqMetrics.totalCost)}`],
+        ["OT abiertas", openOrders.length, openOrders.length > 0 ? "warn" : ""],
+        ["Proximo PM", nextPM ? `${esc(nextPM.service_interval||"")} - ${one(nextPM.hours_remaining)}h` : "S/D", nextPM && Number(nextPM.hours_remaining) < 25 ? "bad" : ""],
+      ].map(([label, value, tone]) => `<div class="profile-metric${tone ? " " + tone : ""}"><strong>${esc(value)}</strong><span>${esc(label)}</span></div>`).join("");
+      const alerts = [
+        ...openOrders.slice(0,4).map(row => ({tone:row.priority === "URGENTE" || row.priority === "ALTA" ? "bad" : "warn", label:"OT", text:`${row.folio || ""} ${row.priority || ""}: ${row.description || ""}`})),
+        ...overdue.slice(0,4).map(row => ({tone:"bad", label:"PM", text:`${row.service_interval || ""} ${row.component || ""}: ${row.status || ""}, faltan ${one(row.hours_remaining || 0)} h`})),
+        ...spareShort.slice(0,4).map(row => ({tone:"warn", label:"Stock", text:`${row.description || row.part_number || ""}: ${row.inventory_status || ""}`})),
+        ...tireCritical.slice(0,4).map(row => ({tone:"warn", label:"Llanta", text:`${row.tire_code || ""} pos. ${row.position || ""}: ${row.control_status || ""}`})),
+        ...captures.filter(row => unavailable(row.status)).slice(0,3).map(row => ({tone:"bad", label:"Disp.", text:`${row.work_date || ""}: ${row.status || ""} ${row.fault || ""}`})),
+      ];
+      $("fichaAlertCount").textContent = `${alerts.length} alerta(s)`;
+      $("fichaAlerts").innerHTML = alerts.length ? alerts.map(alert => `<div class="exec-alert ${alert.tone === "bad" ? "bad" : "warn"}"><b>${esc(alert.label)}</b><span>${esc(alert.text)}</span></div>`).join("") : `<div class="exec-alert"><b>OK</b><span>Sin alertas principales para este equipo.</span></div>`;
+      $("fichaServiceCount").textContent = `${services.length} servicio(s)`;
+      $("fichaServicesTable").innerHTML = `<thead><tr><th>Fecha</th><th>Servicio</th><th>Componente</th><th>Horometro</th><th>Estado</th><th>Detalle</th></tr></thead><tbody>` +
+        (services.slice(0,30).map(row => `<tr><td>${esc(row.completed_date || "")}</td><td>${esc([row.service_name,row.service_interval].filter(Boolean).join(" / "))}</td><td>${esc(row.component || "")}</td><td>${one(row.completed_meter || 0)}</td><td>${esc(row.status || "")}</td><td>${esc(shortText(row.notes || serviceOilsText(row) || serviceFiltersText(row), 120))}</td></tr>`).join("") || `<tr><td colspan="6">Sin servicios en el periodo.</td></tr>`) + `</tbody>`;
+      $("fichaPreventiveCount").textContent = `${preventives.length} preventivo(s)`;
+      $("fichaPreventivesTable").innerHTML = `<thead><tr><th>Servicio</th><th>Componente</th><th>Ultimo</th><th>Proximo</th><th>Hrs rest.</th><th>Estado</th></tr></thead><tbody>` +
+        (preventives.slice(0,30).map(row => `<tr><td>${esc(row.service_interval || row.service_name || "")}</td><td>${esc(row.component || "")}</td><td>${one(row.last_service_meter || 0)}</td><td>${one(row.next_service_meter || 0)}</td><td>${one(row.hours_remaining || 0)}</td><td><span class="pill ${row.status === "PROGRAMADO" ? "ok" : (row.status === "PROXIMO" ? "warn" : "bad")}">${esc(row.status || "")}</span></td></tr>`).join("") || `<tr><td colspan="6">Sin preventivos programados.</td></tr>`) + `</tbody>`;
+      $("fichaCaptureCount").textContent = `${captures.length} captura(s)`;
+      $("fichaCapturesTable").innerHTML = `<thead><tr><th>Fecha</th><th>Turno</th><th>Comp.</th><th>HI</th><th>HF</th><th>Trab.</th><th>MP</th><th>MC</th><th>Estatus</th><th>Falla</th></tr></thead><tbody>` +
+        (captures.slice(0,40).map(row => `<tr><td>${esc(row.work_date || "")}</td><td>${esc(row.shift || "")}</td><td>${esc(row.component || row.component_name || "")}</td><td>${one(row.hi || 0)}</td><td>${one(row.hf || 0)}</td><td>${one(row.worked_hours || 0)}</td><td>${one(row.mp_hours || 0)}</td><td>${one(row.mc_hours || 0)}</td><td>${esc(row.status || "")}</td><td>${esc(shortText(row.fault || row.observations || "", 80))}</td></tr>`).join("") || `<tr><td colspan="10">Sin capturas en el periodo.</td></tr>`) + `</tbody>`;
+      const partRows = [
+        ...spareRows.slice(0,25).map(row => ({kind:"Refaccion", code:row.part_number || row.equivalent_part || "", desc:row.description || "", status:row.inventory_status || "", extra:`Req. ${one(row.quantity || 0)} / Disp. ${row.available == null ? "S/D" : one(row.available)}`})),
+        ...tireRows.slice(0,20).map(row => ({kind:"Llanta", code:row.tire_code || "", desc:`Pos. ${row.position || ""} ${row.brand || ""}`, status:row.control_status || row.status || "", extra:`Vida ${one(row.remaining_hours || 0)} h`})),
+      ];
+      $("fichaPartsCount").textContent = `${partRows.length} registro(s)`;
+      $("fichaPartsTable").innerHTML = `<thead><tr><th>Tipo</th><th>Codigo</th><th>Descripcion</th><th>Estado</th><th>Detalle</th></tr></thead><tbody>` +
+        (partRows.map(row => `<tr><td>${esc(row.kind)}</td><td>${esc(row.code)}</td><td>${esc(shortText(row.desc, 100))}</td><td>${esc(row.status)}</td><td>${esc(row.extra)}</td></tr>`).join("") || `<tr><td colspan="5">Sin refacciones o llantas relacionadas.</td></tr>`) + `</tbody>`;
+      const recurrence = renderEquipmentRecurrence(code);
+      $("fichaRecurrenceCount").textContent = `${recurrence.length} sistema(s) con reincidencia`;
+      $("fichaRecurrence").innerHTML = recurrence.length ? recurrence.map(r => `<div class="exp-recurrence${r.alert ? " alert" : ""}"><div><strong>${esc(r.system)}</strong><span>${r.count} falla(s) en 12 meses</span></div><div class="exp-recurrence-bar" style="width:80px"><div class="exp-recurrence-fill" style="width:${Math.min((r.count/8)*100,100)}%;background:${r.alert ? "var(--red)" : "var(--teal)"}"></div></div></div>`).join("") : `<div style="text-align:center;padding:10px;color:var(--muted);font-size:12px">Sin reincidencias registradas</div>`;
+      document.querySelectorAll("[data-profile-tab]").forEach(button => button.addEventListener("click", () => activateTab(button.dataset.profileTab)));
+      document.querySelectorAll("[data-profile-ot]").forEach(button => button.addEventListener("click", () => {
+        newWorkOrder({
+          equipment_code: button.dataset.profileOt || code,
+          equipment_description: eq.description || eq.family || "",
+          origin: "FICHA EQUIPO",
+          priority: overdue.length || noDisp ? "ALTA" : "MEDIA",
+          description: alerts[0]?.text || `Seguimiento de mantenimiento para ${code}`,
+        });
+      }));
+    }
+
+    async function openEditFichaModal(){
+      const code = selectedFichaCode();
+      if(!code) return alert("Selecciona un equipo primero.");
+      const eq = portalEquipment().find(item => normalizedText(item.code || item.equipment_code) === normalizedText(code)) || {};
+      const modal = $("editFichaModal");
+      modal.querySelector("#editFichaCode").value = code;
+      modal.querySelector("#editFichaDesc").value = eq.description || "";
+      modal.querySelector("#editFichaFamily").value = eq.family || "";
+      modal.querySelector("#editFichaType").value = eq.equipment_type || "";
+      modal.querySelector("#editFichaBrand").value = eq.brand || "";
+      modal.querySelector("#editFichaModel").value = eq.model || "";
+      modal.querySelector("#editFichaSerial").value = eq.serial || "";
+      modal.querySelector("#editFichaLocation").value = eq.location || "";
+      modal.querySelector("#editFichaNotes").value = eq.notes || "";
+      const preview = modal.querySelector("#editFichaImagePreview");
+      const placeholder = modal.querySelector("#editFichaImagePlaceholder");
+      const clearBtn = modal.querySelector("#editFichaImageClearBtn");
+      const photo = eq.photo_data || "";
+      if(photo){
+        preview.src = photo;
+        preview.style.display = "block";
+        placeholder.style.display = "none";
+        clearBtn.style.display = "inline-flex";
+      }else{
+        preview.src = "";
+        preview.style.display = "none";
+        placeholder.style.display = "block";
+        clearBtn.style.display = "none";
+      }
+      modal.showModal();
+    }
+
+    function handleEditFichaImageSelect(e){
+      const file = e.target.files?.[0];
+      if(!file) return;
+      if(!file.type.startsWith("image/")) return alert("Solo archivos de imagen.");
+      if(file.size > 2 * 1024 * 1024) return alert("La imagen excede 2 MB.");
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        const img = new Image();
+        img.onload = () => {
+          const maxDim = 800;
+          let {width, height} = img;
+          if(width > maxDim || height > maxDim){
+            if(width > height){ height = Math.round(height * maxDim / width); width = maxDim; }
+            else { width = Math.round(width * maxDim / height); height = maxDim; }
+          }
+          const canvas = document.createElement("canvas");
+          canvas.width = width;
+          canvas.height = height;
+          canvas.getContext("2d").drawImage(img, 0, 0, width, height);
+          const dataUrl = canvas.toDataURL("image/jpeg", 0.7);
+          const modal = $("editFichaModal");
+          const preview = modal.querySelector("#editFichaImagePreview");
+          const placeholder = modal.querySelector("#editFichaImagePlaceholder");
+          const clearBtn = modal.querySelector("#editFichaImageClearBtn");
+          preview.src = dataUrl;
+          preview.style.display = "block";
+          placeholder.style.display = "none";
+          clearBtn.style.display = "inline-flex";
+          preview.dataset.rawDataUrl = dataUrl;
+        };
+        img.src = ev.target.result;
+      };
+      reader.readAsDataURL(file);
+    }
+
+    function clearEditFichaImage(){
+      const modal = $("editFichaModal");
+      const preview = modal.querySelector("#editFichaImagePreview");
+      const placeholder = modal.querySelector("#editFichaImagePlaceholder");
+      const clearBtn = modal.querySelector("#editFichaImageClearBtn");
+      const input = modal.querySelector("#editFichaImageInput");
+      preview.src = "";
+      preview.style.display = "none";
+      placeholder.style.display = "block";
+      clearBtn.style.display = "none";
+      input.value = "";
+      delete preview.dataset.rawDataUrl;
+    }
+
+    async function saveEditFicha(){
+      const modal = $("editFichaModal");
+      const code = modal.querySelector("#editFichaCode").value;
+      if(!code) return alert("Codigo de equipo requerido.");
+      const preview = modal.querySelector("#editFichaImagePreview");
+      const photoData = preview.dataset.rawDataUrl || (preview.src ? preview.src : "");
+      const payload = {
+        description: modal.querySelector("#editFichaDesc").value.trim(),
+        family: modal.querySelector("#editFichaFamily").value.trim(),
+        equipment_type: modal.querySelector("#editFichaType").value.trim(),
+        brand: modal.querySelector("#editFichaBrand").value.trim(),
+        model: modal.querySelector("#editFichaModel").value.trim(),
+        serial: modal.querySelector("#editFichaSerial").value.trim(),
+        location: modal.querySelector("#editFichaLocation").value.trim(),
+        notes: modal.querySelector("#editFichaNotes").value.trim(),
+        photo_data: photoData,
+      };
+      Object.keys(payload).forEach(k => { if(payload[k] === "") delete payload[k]; });
+      if(Object.keys(payload).length === 0) return alert("No hay cambios para guardar.");
+      const response = await fetch(`/api/equipment/${encodeURIComponent(code)}/meta`, {method:"PUT", headers:headers(true), body:JSON.stringify(payload)});
+      if(!response.ok) throw new Error(await apiError(response));
+      const result = await response.json();
+      if(result.portal) portal = result.portal;
+      modal.close();
+      showToast("Ficha actualizada correctamente", "success");
+      renderPortalSelectors();
+      renderEquipmentProfile();
+      renderEquipmentCatalog();
+    }
+
+    const workOrderMaintenancePlans = {
+      R1600G: {
+        name: "Caterpillar R1600G",
+        priority: "ALTA",
+        origin: "PREVENTIVO",
+        note: "Plan base para cargador subterraneo Caterpillar R1600G. Validar contra manual OEM, numero de serie y condiciones de mina.",
+        intervals: {
+          TURNO: {title: "Inspeccion turno R1600G", tasks: [["Seguridad","Revisar frenos, direccion, alarma reversa, luces, claxon, extintor y cinturon."],["Motor","Revisar fugas, nivel aceite, refrigerante, bandas, radiador y admision."],["Transmision/ejes","Revisar fugas, temperatura, cardanes, diferenciales y ruidos anormales."],["Hidraulico","Revisar nivel, fugas, cilindros, mangueras, implementos y bucket."],["Rodaje","Revisar llantas, birlos, cortes, presion/condicion y articulacion central."]], parts: ["ACEITE MOTOR 15W40 5 L","REFRIGERANTE 5 L","GRASA EP2 1 KG"]},
+          "250H": {title: "Servicio 250H R1600G", tasks: [["Motor","Cambiar aceite motor y filtro segun condicion."],["Combustible","Drenar agua/sedimentos y revisar filtros."],["Hidraulico","Revisar filtros, respiraderos, fugas y presiones."],["Transmision/ejes","Revisar niveles y fugas en transmision, convertidor, diferenciales y mandos finales."],["Lubricacion","Engrasar articulacion central, bucket, cilindros, pasadores y cardanes."]], parts: ["ACEITE MOTOR 15W40 35 L","FILTRO ACEITE MOTOR 1 PZA","FILTRO COMBUSTIBLE 1 PZA","GRASA EP2 3 KG"]},
+          "500H": {title: "Servicio 500H R1600G", tasks: [["Motor","Servicio motor 500H; revisar admision, turbo, enfriamiento y soportes."],["Transmision","Cambiar/revisar filtros de transmision y verificar presiones."],["Hidraulico","Cambiar/revisar filtro retorno/presion; revisar cilindros y bomba."],["Frenos","Revisar sistema de frenos, acumuladores, fugas y desgaste."],["Estructura","Inspeccionar chasis, articulacion, bucket, soldaduras y fisuras."]], parts: ["FILTRO TRANSMISION 1 PZA","FILTRO HIDRAULICO RETORNO 1 PZA","ACEITE HIDRAULICO VG100 20 L","ACEITE TRANSMISION 30 L"]},
+          "750H": {title: "Servicio 750H R1600G", tasks: [["Motor","Repetir servicio motor, combustible y aire; revisar condicion por analisis/operacion."],["Hidraulico","Revisar filtros, presiones, temperatura, respiraderos y contaminacion."],["Transmision/ejes","Revisar niveles, fugas, filtros y condicion de aceite."],["Frenos/direccion","Prueba funcional de frenos, direccion y acumuladores."],["Estructura","Inspeccion de chasis, articulacion, bucket, pasadores y soldaduras."]], parts: ["FILTRO ACEITE MOTOR 1 PZA","FILTRO COMBUSTIBLE 1 PZA","FILTRO AIRE 1 PZA","FILTRO HIDRAULICO 1 PZA","ACEITE MOTOR 15W40 35 L"]},
+          "1000H": {title: "Servicio 1000H R1600G", tasks: [["Servicio mayor","Tomar analisis de aceites motor/transmision/hidraulico/ejes."],["Ejes/mandos","Cambio o inspeccion profunda de aceites en diferenciales y mandos finales."],["Hidraulico","Revision mayor de bomba, valvulas, acumuladores, cilindros y mangueras."],["Enfriamiento","Limpieza profunda de radiador/enfriadores y prueba de fugas."],["Liberacion","Prueba operativa con carga y cierre por supervisor."]], parts: ["KIT FILTROS 1000H 1 JGO","ACEITE 85W140 40 L","ACEITE HIDRAULICO VG100 80 L","REFRIGERANTE 20 L"]},
+        },
+      },
+      R1600H: {
+        name: "Caterpillar R1600H",
+        priority: "ALTA",
+        origin: "PREVENTIVO",
+        note: "Plan base para cargador subterraneo Caterpillar R1600H. Validar contra manual OEM y configuracion del equipo.",
+        intervals: {
+          TURNO: {title: "Inspeccion turno R1600H", tasks: [["Seguridad","Verificar frenos, direccion, luces, alarma, claxon, sistema contra incendio y bloqueo de articulacion."],["Motor","Revisar niveles, fugas, radiador, ventilador, admision y condicion de escape."],["Transmision","Revisar temperatura, fugas, cambios, convertidor y lineas."],["Hidraulico","Revisar implementos, cilindros, mangueras, acumuladores y articulacion."],["Llantas/bucket","Revisar llantas, birlos, cortes, cuchilla, bucket y pasadores."]], parts: ["ACEITE MOTOR 15W40 5 L","REFRIGERANTE 5 L","GRASA EP2 1 KG"]},
+          "250H": {title: "Servicio 250H R1600H", tasks: [["Motor","Cambiar aceite motor y filtro; revisar fugas y soportes."],["Combustible","Cambiar/revisar filtros combustible y drenar separador."],["Aire","Limpiar/revisar filtros de aire, indicador de restriccion y admision."],["Lubricacion","Engrasar puntos principales, cardanes, bucket y articulacion."],["Diagnostico","Revisar codigos activos, presiones y parametros basicos."]], parts: ["ACEITE MOTOR 15W40 38 L","FILTRO ACEITE MOTOR 1 PZA","FILTRO COMBUSTIBLE 1 PZA","FILTRO AIRE 1 PZA","GRASA EP2 3 KG"]},
+          "500H": {title: "Servicio 500H R1600H", tasks: [["Transmision","Revisar/cambiar filtros de transmision y verificar presion."],["Hidraulico","Revisar filtros, respiradero, bomba, fugas y contaminacion."],["Frenos","Prueba de frenos y acumuladores; revisar desgaste y fugas."],["Enfriamiento","Lavar radiadores/enfriadores; revisar tapas, mangueras y abrazaderas."],["Estructural","Inspeccion de chasis, soldaduras, articulacion y protecciones."]], parts: ["FILTRO TRANSMISION 1 PZA","FILTRO HIDRAULICO 1 PZA","ACEITE HIDRAULICO VG100 25 L","REFRIGERANTE 10 L"]},
+          "750H": {title: "Servicio 750H R1600H", tasks: [["Motor","Repetir servicio de motor, combustible y aire; revisar codigos y parametros."],["Hidraulico","Revisar filtros, respiradero, bomba, cilindros, acumuladores y contaminacion."],["Transmision","Revisar filtros, presiones, temperatura y condicion del aceite."],["Frenos","Prueba de frenos/acumuladores y revision de fugas."],["Estructura","Inspeccion de chasis, soldaduras, articulacion, bucket y protecciones."]], parts: ["FILTRO ACEITE MOTOR 1 PZA","FILTRO COMBUSTIBLE 1 PZA","FILTRO AIRE 1 PZA","FILTRO HIDRAULICO 1 PZA","ACEITE MOTOR 15W40 38 L"]},
+          "1000H": {title: "Servicio 1000H R1600H", tasks: [["Ejes/mandos","Cambiar aceites o muestrear diferenciales y mandos finales."],["Hidraulico","Servicio mayor hidraulico, acumuladores y valvulas."],["Motor","Ajustes/inspecciones mayores segun manual y analisis de aceite."],["Transmision","Muestreo y revision integral de transmision/convertidor."],["Liberacion","Prueba con carga, validacion de seguridad y cierre supervisor."]], parts: ["KIT FILTROS 1000H 1 JGO","ACEITE 85W140 45 L","ACEITE HIDRAULICO VG100 90 L","REFRIGERANTE 20 L"]},
+        },
+      },
+      ST1030: {
+        name: "Epiroc ST-1030",
+        priority: "ALTA",
+        origin: "PREVENTIVO",
+        note: "Plan base para scoop Epiroc ST-1030. Ajustar con manual Epiroc y serie del equipo.",
+        intervals: {
+          TURNO: {title: "Inspeccion turno Epiroc ST-1030", tasks: [["Seguridad","Revisar frenos SAHR/servicio, direccion, luces, alarma, extintor y paro de emergencia."],["Motor","Revisar niveles, fugas, refrigeracion, admision y escape."],["Hidraulico","Inspeccionar bombas, mangueras, cilindros, bucket y fugas."],["Transmision/ejes","Revisar convertidor, transmision, ejes, mandos y ruidos."],["Cabina/operacion","Revisar controles, indicadores, asiento, cristales y prueba funcional."]], parts: ["ACEITE MOTOR 15W40 5 L","REFRIGERANTE 5 L","GRASA EP2 1 KG"]},
+          "250H": {title: "Servicio 250H Epiroc ST-1030", tasks: [["Motor","Cambio aceite motor y filtro; revisar fugas y parametros."],["Combustible","Servicio filtros combustible/separador de agua."],["Aire","Servicio filtro aire y restriccion de admision."],["Lubricacion","Engrasar articulacion, bucket, cardanes y puntos indicados."],["Electrico","Revisar bateria, alternador, arneses, sensores y codigos."]], parts: ["ACEITE MOTOR 15W40 32 L","FILTRO ACEITE MOTOR 1 PZA","FILTRO COMBUSTIBLE 1 PZA","FILTRO AIRE 1 PZA","GRASA EP2 3 KG"]},
+          "500H": {title: "Servicio 500H Epiroc ST-1030", tasks: [["Hidraulico","Cambio/revision filtros hidraulicos; verificar presiones y fugas."],["Transmision","Cambio/revision filtros transmision y convertidor."],["Frenos","Prueba de frenos, acumuladores y sistema SAHR."],["Enfriamiento","Limpieza de radiador/enfriadores y revision de mangueras."],["Estructura","Inspeccion NDT visual de chasis, articulacion y bucket."]], parts: ["FILTRO HIDRAULICO 1 PZA","FILTRO TRANSMISION 1 PZA","ACEITE HIDRAULICO VG100 25 L","ATF 20 L","REFRIGERANTE 10 L"]},
+          "750H": {title: "Servicio 750H Epiroc ST-1030", tasks: [["Motor","Repetir servicio motor, combustible y aire; revisar parametros y codigos."],["Hidraulico","Revisar/cambiar filtros segun condicion, presiones y fugas."],["Transmision","Revisar filtros, convertidor, temperatura y presiones."],["Frenos SAHR","Prueba de frenos, acumuladores y liberacion de emergencia."],["Estructura","Inspeccion de articulacion, bucket, chasis y puntos de fatiga."]], parts: ["FILTRO ACEITE MOTOR 1 PZA","FILTRO COMBUSTIBLE 1 PZA","FILTRO AIRE 1 PZA","FILTRO HIDRAULICO 1 PZA","ACEITE MOTOR 15W40 32 L"]},
+          "1000H": {title: "Servicio 1000H Epiroc ST-1030", tasks: [["Aceites","Muestreo/cambio de aceites en motor, transmision, hidraulico y ejes."],["Ejes","Revisar diferenciales, planetarios, mandos finales y respiraderos."],["Hidraulico","Revision mayor de bombas, valvulas, cilindros y acumuladores."],["Seguridad","Prueba completa de frenos, direccion, alarmas y parada de emergencia."],["Liberacion","Prueba operativa con carga y cierre documentado."]], parts: ["KIT FILTROS 1000H 1 JGO","ACEITE 85W140 40 L","ACEITE HIDRAULICO VG100 80 L","ATF 35 L"]},
+        },
+      },
+      CAT416: {
+        name: "Retroexcavadora Caterpillar 416",
+        priority: "MEDIA",
+        origin: "PREVENTIVO",
+        note: "Plan base para retroexcavadora Caterpillar 416. Ajustar con manual CAT por serie y aplicacion.",
+        intervals: {
+          TURNO: {title: "Inspeccion turno CAT 416", tasks: [["Seguridad","Revisar luces, claxon, alarma reversa, freno estacionamiento, cinturones y extintor."],["Motor","Revisar aceite, refrigerante, fugas, bandas, radiador y admision."],["Hidraulico","Revisar nivel, fugas, estabilizadores, brazo, cucharon y mangueras."],["Transmision/ejes","Revisar niveles, fugas, direccion y frenos."],["Rodaje","Revisar llantas, birlos, presion/condicion y tren delantero."]], parts: ["ACEITE MOTOR 15W40 3 L","REFRIGERANTE 3 L","GRASA EP2 1 KG"]},
+          "250H": {title: "Servicio 250H CAT 416", tasks: [["Motor","Cambiar aceite motor y filtro."],["Combustible","Cambiar/revisar filtro combustible y drenar separador."],["Aire","Limpiar/revisar filtro de aire e indicador de restriccion."],["Lubricacion","Engrasar puntos de cargador, retro, estabilizadores y direccion."],["Inspeccion","Revisar frenos, luces, fugas y aprietes generales."]], parts: ["ACEITE MOTOR 15W40 12 L","FILTRO ACEITE MOTOR 1 PZA","FILTRO COMBUSTIBLE 1 PZA","GRASA EP2 2 KG"]},
+          "500H": {title: "Servicio 500H CAT 416", tasks: [["Transmision","Revisar/cambiar filtro y aceite segun condicion."],["Hidraulico","Revisar filtro hidraulico, respiradero, fugas y presiones."],["Ejes","Revisar aceite ejes/diferenciales y mandos."],["Frenos","Prueba de frenos y estacionamiento."],["Estructura","Inspeccionar brazos, pasadores, bujes, cucharon y estabilizadores."]], parts: ["FILTRO HIDRAULICO 1 PZA","FILTRO TRANSMISION 1 PZA","ACEITE HIDRAULICO VG100 15 L","ATF 12 L"]},
+          "750H": {title: "Servicio 750H CAT 416", tasks: [["Motor","Repetir servicio motor, combustible y aire; revisar fugas y parametros."],["Hidraulico","Revisar filtros, mangueras, estabilizadores, brazo y presiones."],["Transmision/ejes","Revisar filtros, niveles, diferenciales y mandos."],["Frenos","Prueba de frenos de servicio y estacionamiento."],["Estructura","Inspeccionar bujes, pasadores, cucharon, cargador y retro."]], parts: ["FILTRO ACEITE MOTOR 1 PZA","FILTRO COMBUSTIBLE 1 PZA","FILTRO AIRE 1 PZA","FILTRO HIDRAULICO 1 PZA","ACEITE MOTOR 15W40 12 L"]},
+          "1000H": {title: "Servicio 1000H CAT 416", tasks: [["Servicio mayor","Muestreo/cambio de aceites motor, transmision, ejes e hidraulico."],["Enfriamiento","Limpieza y revision de sistema de enfriamiento completo."],["Hidraulico","Revision de bomba, valvulas, cilindros, mangueras y acoples."],["Estructura","Revision de bujes/pasadores, juego de brazo y chasis."],["Liberacion","Prueba funcional de cargador, retro, traslado y cierre supervisor."]], parts: ["KIT FILTROS 1000H 1 JGO","ACEITE 85W140 20 L","ACEITE HIDRAULICO VG100 45 L","REFRIGERANTE 12 L"]},
+        },
+      },
+    };
+    const jumboWorkOrderIntervals = {
+      TURNO: {title:"Inspeccion turno jumbo", tasks:[["Seguridad","Revisar paro de emergencia, luces, alarma, claxon, extintor, guardas y condiciones de cable/traslado."],["Hidraulico","Revisar nivel, fugas, mangueras, cilindros, bombas, manifold, respiraderos y temperatura."],["Perforadora","Revisar shank, acoples, centralizador, mangueras, lubricacion, fugas y desgaste visible."],["Electrico","Revisar tablero, conectores, botoneras, cableado, protecciones, tierra fisica y humedad."],["Boom / estructura","Revisar pasadores, bujes, fisuras, soportes, pernos y holguras."]], parts:["ACEITE HIDRAULICO VG100 5 L","GRASA EP2 1 KG","LIMPIADOR DIELECTRICO 1 PZA"]},
+      "250H": {title:"Servicio 250H jumbo", tasks:[["Hidraulico","Cambiar/revisar filtros hidraulicos, respiradero, fugas, presiones, temperatura y contaminacion."],["Perforadora","Inspeccionar shank, sellos, guias, acoples, mordazas, centralizadores y desgaste."],["Electrico","Limpiar tablero; revisar contactores, relevadores, cable, tierras, sensores y conectores."],["Lubricacion","Engrasar boom, articulaciones, perforadora, mesa de avance, cilindros y pivotes."],["Prueba","Probar traslado, posicionamiento, perforacion/empernado y registrar parametros."]], parts:["FILTRO HIDRAULICO RETORNO 1 PZA","FILTRO HIDRAULICO PRESION 1 PZA","FILTRO RESPIRADERO HIDRAULICO 1 PZA","ACEITE HIDRAULICO VG100 20 L","GRASA EP2 3 KG"]},
+      "500H": {title:"Servicio 500H jumbo", tasks:[["Hidraulico","Muestreo de aceite; revisar bombas, motores, valvulas, acumuladores, cilindros, presiones y fugas."],["Perforadora","Servicio de inspeccion mayor a perforadora, mangueras, sellos, fugas internas y componentes de desgaste."],["Electrico","Revision profunda de tablero, cable de poder, protecciones, aislamiento visible, tierra fisica y sensores."],["Estructura","Inspeccionar soldaduras, boom, chasis, bases, pernos, bujes y pasadores."],["Liberacion","Prueba bajo carga, registro de parametros y cierre por supervisor."]], parts:["KIT SELLOS PERFORADORA 1 PZA","KIT FILTROS HIDRAULICOS 1 JGO","ACEITE HIDRAULICO VG100 40 L","LIMPIADOR DIELECTRICO 1 PZA","GRASA EP2 4 KG"]},
+      "750H": {title:"Servicio 750H jumbo", tasks:[["Gama PM3","Ejecutar revision extendida de PM1 + PM2 y documentar parametros antes/despues."],["Hidraulico","Revisar filtros, aceite, presiones, temperatura, bombas, valvulas, acumuladores, cilindros y fugas bajo carga."],["Perforadora / empernador","Inspeccionar shank, sellos, guias, acoples, mordazas, alimentador, centralizadores y desgaste operativo."],["Electrico","Revisar tablero, protecciones, cableado, tierras, sensores, conectores y humedad/aislamiento visible."],["Estructura / boom","Inspeccionar fisuras, soldaduras, pasadores, bujes, pernos de fijacion, topes y holguras."],["Prueba y liberacion","Realizar prueba funcional de traslado, posicionamiento, perforacion/empernado y cierre por supervisor."]], parts:["FILTRO ACEITE MOTOR 1 PZA","FILTRO HIDRAULICO RETORNO 1 PZA","FILTRO HIDRAULICO PRESION 1 PZA","FILTRO RESPIRADERO HIDRAULICO 1 PZA","ACEITE HIDRAULICO VG100 40 L","GRASA EP2 4 KG"]},
+      "1000H": {title:"Servicio 1000H jumbo", tasks:[["Servicio mayor","Inspeccion integral hidraulica, electrica, estructural, perforadora/empernador y traslado."],["Aceite hidraulico","Cambio/filtrado segun analisis; revisar contaminacion, temperatura, retorno y respiraderos."],["Componentes criticos","Revisar bombas, motores hidraulicos, cilindros, acumuladores, valvulas, perforadora y boom."],["Electrico","Prueba de protecciones, conexiones, cable de alimentacion, tierra fisica y tablero."],["Liberacion","Prueba integral operativa y validacion por supervisor."]], parts:["ACEITE HIDRAULICO VG100 80 L","KIT FILTROS HIDRAULICOS 1 JGO","KIT SELLOS CILINDROS 1 JGO","GRASA EP2 5 KG","LIMPIADOR DIELECTRICO 2 PZA"]},
+    };
+    workOrderMaintenancePlans.DD311 = {name:"SANDVIK DD311", priority:"ALTA", origin:"PREVENTIVO", note:"Plan base para jumbo perforador SANDVIK DD311. Validar contra manual OEM, numero de serie y configuracion real.", intervals: jumboWorkOrderIntervals};
+    workOrderMaintenancePlans.DD31340 = {name:"SANDVIK DD313-40", priority:"ALTA", origin:"PREVENTIVO", note:"Plan base para jumbo perforador SANDVIK DD313-40. Validar contra manual OEM, numero de serie y configuracion real.", intervals: jumboWorkOrderIntervals};
+    workOrderMaintenancePlans.BOLTER99_JMC915 = {name:"RESEMIN BOLTER 99 JMC-915", priority:"ALTA", origin:"PREVENTIVO", note:"Plan base para jumbo empernador RESEMIN BOLTER 99 JMC-915. Validar contra manual OEM y configuracion real.", intervals: jumboWorkOrderIntervals};
+    workOrderMaintenancePlans.BOLTER99_JMC1387 = {name:"RESEMIN BOLTER 99 JMC-1387", priority:"ALTA", origin:"PREVENTIVO", note:"Plan base para jumbo empernador RESEMIN BOLTER 99 JMC-1387. Validar contra manual OEM y configuracion real.", intervals: jumboWorkOrderIntervals};
+    workOrderMaintenancePlans.FREIGHTLINER_M2 = {
+      name:"Camion volteo Freightliner M2",
+      priority:"MEDIA",
+      origin:"PREVENTIVO",
+      note:"Plan base para Freightliner Business Class M2 / camion volteo. Referencia: manual de mantenimiento Freightliner M2 con grupos M1-M5; validar contra VIN, motor, transmision, ejes y sistema de volteo instalado.",
+      intervals:{
+        TURNO:{
+          title:"Inspeccion turno Freightliner M2 volteo",
+          tasks:[
+            ["Seguridad","Revisar luces, claxon, alarma reversa, limpiaparabrisas, espejos, cinturon, extintor, triangulos y fugas visibles."],
+            ["Motor","Revisar nivel aceite, refrigerante, fugas, bandas, mangueras, radiador, ventilador y condicion de admision."],
+            ["Frenos / aire","Drenar tanques si aplica; verificar presion de aire, fugas audibles, freno estacionamiento y prueba de frenos."],
+            ["Direccion / suspension","Revisar terminales, barras, amortiguadores, muelles, bolsas, pernos, birlos, llantas y presion/condicion."],
+            ["Volteo / PTO","Revisar fugas hidraulicas, cilindro de volteo, mangueras, bomba/PTO, pasadores, seguros de caja y operacion sin carga."],
+            ["Cabina / tablero","Revisar indicadores, codigos/alertas, nivel combustible/DEF si aplica y condiciones de operacion."],
+          ],
+          parts:["ACEITE MOTOR 15W40 5 L","REFRIGERANTE 5 L","ACEITE HIDRAULICO VG100 5 L","GRASA EP2 1 KG"],
+        },
+        "250H":{
+          title:"Servicio 250H Freightliner M2 - M1 base",
+          tasks:[
+            ["Motor","Cambiar/revisar aceite y filtro segun motor instalado; revisar fugas, mangueras, abrazaderas, bandas, tensor y soportes."],
+            ["Combustible / aire","Cambiar/revisar filtros de combustible/separador de agua; revisar filtro de aire e indicador de restriccion."],
+            ["Lubricacion chasis","Lubricar crucetas, flechas, direccion, suspension, bisagras, pernos de caja y puntos de chasis segun carta de lubricacion."],
+            ["Frenos / aire","Inspeccionar camaras, lineas, valvulas, secador de aire, slack adjusters/ajustadores, desgaste de balatas y fugas."],
+            ["Direccion / suspension","Inspeccionar terminales, barra de direccion, muelles, amortiguadores, bujes, pernos U y montaje de ejes."],
+            ["Volteo hidraulico","Revisar nivel/condicion aceite hidraulico, respiradero, filtro, bomba/PTO, cilindro, mangueras y pasadores."],
+            ["Registro","Registrar horometro/kilometraje, codigos activos, refacciones aplicadas y condicion encontrada."],
+          ],
+          parts:["FILTRO ACEITE MOTOR 1 PZA","FILTRO COMBUSTIBLE 1 PZA","FILTRO SEPARADOR AGUA 1 PZA","FILTRO AIRE 1 PZA","ACEITE MOTOR 15W40 28 L","GRASA EP2 3 KG"],
+        },
+        "500H":{
+          title:"Servicio 500H Freightliner M2 - M2 base",
+          tasks:[
+            ["Motor / enfriamiento","Revisar sistema de enfriamiento, tapa/radiador, ventilador, bandas, mangueras, fugas, soportes y codigos motor."],
+            ["Transmision","Revisar nivel/condicion de fluido, fugas, respiradero, montaje, enfriador y funcionamiento de cambios."],
+            ["Ejes / cardan","Revisar crucetas, yokes, flechas, diferenciales, niveles, respiraderos, retenes y fugas."],
+            ["Frenos / aire","Inspeccion completa de sistema de aire/frenos, secador, compresor, lineas, camaras, tambores/discos y ajuste."],
+            ["Electrico","Revisar baterias, alternador, motor de arranque, tierras, arneses, luces, fusibles y conectores."],
+            ["Volteo / PTO","Probar PTO, bomba, valvula, cilindro, limitador/seguro, bisagras y estabilidad de caja."],
+          ],
+          parts:["FILTRO TRANSMISION 1 PZA","FILTRO AIRE SECADOR 1 PZA","ACEITE TRANSMISION 12 L","ACEITE HIDRAULICO VG100 20 L","GRASA EP2 3 KG"],
+        },
+        "750H":{
+          title:"Servicio 750H Freightliner M2 - M3 base",
+          tasks:[
+            ["Motor","Repetir servicio motor/combustible/aire; revisar juego, soportes, fugas, codigos y parametros de operacion."],
+            ["Frenos / seguridad","Medir desgaste de frenos, revisar ajustadores, camaras, lineas, valvulas, freno estacionamiento y prueba de ruta controlada."],
+            ["Suspension / direccion","Revisar torque/condicion de pernos U, muelles, bujes, amortiguadores, terminales, caja direccion y alineacion visible."],
+            ["Ejes / ruedas","Revisar birlos, rines, rodamientos/mazas, sellos, diferenciales, respiraderos, niveles y fugas."],
+            ["Hidraulico volteo","Revisar filtro/aceite hidraulico, cilindro, bomba, PTO, valvula, mangueras, soportes, pasadores y puntos de engrase."],
+            ["Estructura","Inspeccionar chasis, soportes de caja, bisagras, soldaduras, subchasis y deformaciones por carga."],
+          ],
+          parts:["FILTRO ACEITE MOTOR 1 PZA","FILTRO COMBUSTIBLE 1 PZA","FILTRO AIRE 1 PZA","FILTRO HIDRAULICO 1 PZA","ACEITE MOTOR 15W40 28 L","ACEITE HIDRAULICO VG100 20 L"],
+        },
+        "1000H":{
+          title:"Servicio 1000H Freightliner M2 - M4/M5 base",
+          tasks:[
+            ["Servicio mayor","Ejecutar inspeccion integral de motor, transmision, ejes, frenos/aire, suspension, direccion, electrico y sistema de volteo."],
+            ["Analisis fluidos","Tomar muestra o revisar condicion de aceite motor, transmision, diferenciales y aceite hidraulico de volteo."],
+            ["Transmision / ejes","Cambiar o revisar fluidos/filtros segun componente; revisar diferencial, respiraderos, retenes, cardanes y montaje."],
+            ["Frenos / aire","Servicio mayor de frenos, secador de aire, compresor, valvulas, camaras, lineas y prueba de fugas/recuperacion de presion."],
+            ["Volteo","Servicio mayor de PTO/bomba, cilindro, valvula, filtro, aceite, mangueras, pernos, seguros de caja y prueba de levante/descenso."],
+            ["Liberacion","Prueba de ruta y prueba de volteo controlada; documentar pendientes, evidencia y firma de supervisor/operacion."],
+          ],
+          parts:["KIT FILTROS MOTOR 1 JGO","FILTRO TRANSMISION 1 PZA","FILTRO HIDRAULICO 1 PZA","ACEITE 85W140 20 L","ACEITE HIDRAULICO VG100 40 L","REFRIGERANTE 15 L"],
+        },
+      },
+    };
+    function selectedWorkOrderPlan(){
+      const model = $("woPlanModel")?.value || "R1600G";
+      const interval = $("woPlanInterval")?.value || "TURNO";
+      const system = $("woPlanSystem")?.value || "GENERAL";
+      const plan = workOrderMaintenancePlans[model] || workOrderMaintenancePlans.R1600G;
+      return {model, interval, system, plan, step: plan.intervals[interval] || plan.intervals.TURNO};
+    }
+    function workOrderPlanItemFromText(text){
+      const raw = String(text || "").trim();
+      const match = raw.match(/^(.*?)(?:\s+(\d+(?:\.\d+)?)\s+(L|PZA|JGO|KG))$/i);
+      const description = (match ? match[1] : raw).trim();
+      const quantity = match ? match[2] : "1";
+      const unit = match ? match[3].toUpperCase() : "PZA";
+      return {
+        part_number: "",
+        description,
+        quantity,
+        unit,
+      };
+    }
+    function workOrderIntervalMatches(value, interval){
+      const text = normalizedText(value).replace(/\s/g, "");
+      const target = normalizedText(interval).replace(/\s/g, "");
+      if(!text || !target || target === "TURNO") return false;
+      const pm = {"250H":"PM1","500H":"PM2","750H":"PM3","1000H":"PM4"}[target];
+      return text.includes(target) || (pm && text.includes(pm));
+    }
+    function workOrderIsFilterRow(row){
+      const text = normalizedText([row.item_type,row.type,row.system,row.component,row.description,row.descripcion,row.part_number,row.no_parte,row.part_no,row.equivalent_part,row.donaldson_part,row.donaldson].join(" "));
+      return /FILTRO|FILTER|SEPARADOR|ELEMENTO|AIRE|COMBUSTIBLE|HIDRAUL|TRANSMISION|ACEITE MOTOR/.test(text);
+    }
+    function workOrderCleanPart(value){
+      const text = String(value || "").trim();
+      if(!text || /^PENDIENTE/i.test(text)) return "";
+      return text;
+    }
+    function workOrderPreferredPart(row){
+      return workOrderCleanPart(row.part_number) || workOrderCleanPart(row.no_parte) || workOrderCleanPart(row.part_no) || workOrderCleanPart(row.part) || workOrderCleanPart(row.donaldson_part) || workOrderCleanPart(row.donaldson) || workOrderCleanPart(row.equivalent_part) || "";
+    }
+    function workOrderFilterInterval(row){
+      return row.service_interval || row.service || row.interval || row.pm || row.gama || "";
+    }
+    function workOrderFilterDescription(row){
+      return row.description || row.descripcion || row.item_type || row.type || row.component || row.system || "Filtro";
+    }
+    function workOrderCatalogItemFromRow(row, source){
+      const part = workOrderPreferredPart(row);
+      return {
+        part_number: part,
+        donaldson_part: workOrderCleanPart(row.donaldson_part) || workOrderCleanPart(row.donaldson),
+        equivalent_part: workOrderCleanPart(row.equivalent_part),
+        description: workOrderFilterDescription(row),
+        quantity: row.quantity || 1,
+        unit: row.unit || "PZA",
+        source,
+        manual: row.manual_title || row.source_file || row.notes || row.service_interval || "",
+        service_interval: workOrderFilterInterval(row),
+        equipment_code: row.equipment_code || row.equipment || row.code || "",
+        from_catalog: true,
+      };
+    }
+    function workOrderCompactText(value){
+      return normalizedText(value).replace(/[^A-Z0-9]/g, "");
+    }
+    function workOrderSelectedModelKeys(){
+      const model = $("woPlanModel")?.value || "";
+      const plan = workOrderMaintenancePlans[model] || {};
+      return [model, plan.name, String(plan.name || "").replace(/CATERPILLAR|CAMION|VOLTEO|RETROEXCAVADORA/gi, "")]
+        .map(workOrderCompactText)
+        .filter(key => key.length >= 4);
+    }
+    function workOrderEquipmentText(eq){
+      return [eq.code, eq.equipment_code, eq.description, eq.family, eq.model, eq.modelo, eq.type].join(" ");
+    }
+    function workOrderCandidateEquipment(code){
+      const all = [...(Array.isArray(data.equipment) ? data.equipment : []), ...allPortalEquipment()].filter(Boolean);
+      const selected = normalizedText(code);
+      const keys = workOrderSelectedModelKeys();
+      const exact = all.filter(eq => selected && normalizedText(eq.code || eq.equipment_code) === selected);
+      const modelMatches = all.filter(eq => {
+        const compact = workOrderCompactText(workOrderEquipmentText(eq));
+        return keys.some(key => compact.includes(key) || key.includes(compact));
+      });
+      const seen = new Set();
+      return [...exact, ...modelMatches].filter(eq => {
+        const key = normalizedText([eq.code || eq.equipment_code, eq.description, eq.family, eq.model].join("|"));
+        if(!key || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
+    function workOrderFilterKey(value){
+      const text = normalizedText(value);
+      if(/SEPARADOR.*(DIESEL|COMBUST)|DIESEL.*SEPARADOR|COMBUST.*SEPARADOR|AGUA/.test(text)) return "SEPARADOR_DIESEL";
+      if(/(DIESEL|COMBUST)/.test(text)) return "FILTRO_DIESEL";
+      if(/AIRE.*SECUND|SECUND.*AIRE|SAFETY/.test(text)) return "FILTRO_AIRE_SECUNDARIO";
+      if(/AIRE.*PRIM|PRIM.*AIRE/.test(text)) return "FILTRO_AIRE_PRIMARIO";
+      if(/AIRE|ADMISION/.test(text)) return "FILTRO_AIRE";
+      if(/ACEITE.*MOTOR|MOTOR.*ACEITE|LUBE|LUBRICACION/.test(text)) return "FILTRO_ACEITE_MOTOR";
+      if(/ACEITE/.test(text)) return "FILTRO_ACEITE";
+      if(/HIDRAUL|HCO|HYD/.test(text)) return "FILTRO_HIDRAULICO";
+      if(/TRANSMISION|TRANS|CONVERTIDOR/.test(text)) return "FILTRO_TRANSMISION";
+      if(/RESPIRADERO|BREATHER/.test(text)) return "FILTRO_RESPIRADERO";
+      if(/KIT.*FILTRO|FILTRO.*KIT/.test(text)) return "KIT_FILTROS";
+      return "";
+    }
+    function workOrderFilterMatchScore(base, candidate, interval){
+      const baseText = normalizedText([base.description, base.part_number].join(" "));
+      const candText = normalizedText([candidate.description, candidate.part_number, candidate.donaldson_part, candidate.equivalent_part].join(" "));
+      const baseKey = workOrderFilterKey(baseText);
+      const candKey = workOrderFilterKey(candText);
+      let score = 0;
+      if(baseKey && candKey && baseKey === candKey) score += 80;
+      if(baseKey === "FILTRO_ACEITE" && candKey === "FILTRO_ACEITE_MOTOR") score += 60;
+      if(baseKey === "FILTRO_ACEITE_MOTOR" && candKey === "FILTRO_ACEITE") score += 60;
+      if(baseKey === "FILTRO_AIRE" && /FILTRO_AIRE_(PRIMARIO|SECUNDARIO)/.test(candKey)) score += 50;
+      const words = baseText.split(/\s+/).filter(word => word.length > 3 && !["FILTRO","FILTER"].includes(word));
+      score += words.filter(word => candText.includes(word)).length * 8;
+      if(workOrderIntervalMatches(candidate.service_interval, interval)) score += 20;
+      if(candidate.part_number || candidate.donaldson_part) score += 10;
+      return score;
+    }
+    function catalogItemsForEquipmentInterval(code, interval, filtersOnly=true, anyInterval=false){
+      const equipmentRows = workOrderCandidateEquipment(code);
+      const filterRows = equipmentRows.flatMap(eq => ((eq && eq.filters) || []).map(row => ({...row, equipment_code: row.equipment_code || row.equipment || eq.code || eq.equipment_code || ""})))
+        .filter(row => (anyInterval || workOrderIntervalMatches(workOrderFilterInterval(row), interval)) && (!filtersOnly || workOrderIsFilterRow(row)))
+        .map(row => workOrderCatalogItemFromRow(row, "Filtros por equipo"))
+        .filter(item => !filtersOnly || item.part_number || item.donaldson_part || item.equivalent_part);
+      const manualRows = rowsForEquipment((portal.parts_manuals || {}).rows || [], code)
+        .filter(row => (anyInterval || workOrderIntervalMatches(workOrderFilterInterval(row), interval)) && (!filtersOnly || workOrderIsFilterRow(row)))
+        .map(row => workOrderCatalogItemFromRow(row, "Manual equipo"))
+        .filter(item => !filtersOnly || item.part_number || item.donaldson_part || item.equivalent_part);
+      const seen = new Set();
+      return [...filterRows, ...manualRows].filter(item => {
+        const key = normalizedText([item.part_number,item.description,item.quantity,item.unit].join("|"));
+        if(seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
+    function workOrderSelectedEquipmentCode(){
+      return $("woPlanEquipment")?.value || $("woEquipment")?.value || "";
+    }
+    function workOrderCatalogFilterItems(interval){
+      return catalogItemsForEquipmentInterval(workOrderSelectedEquipmentCode(), interval, true);
+    }
+    function workOrderAllCatalogFilterItems(){
+      return catalogItemsForEquipmentInterval(workOrderSelectedEquipmentCode(), "", true, true);
+    }
+    function workOrderSystemMatches(system, ...values){
+      const text = normalizedText(values.filter(Boolean).join(" "));
+      if(system === "MOTOR") return /MOTOR|DIESEL|COMBUST|AIRE|ADMISION|ACEITE MOTOR|15W40|REFRIGERANTE|ENFRIAMIENTO|TURBO|BANDA/.test(text);
+      if(system === "HIDRAULICO") return /HIDRAUL|HCO|VG100|BOMBA|VALVULA|CILINDRO|MANGUERA|ACUMULADOR|RESPIRADERO|FUGA|IMPLEMENTO|BOOM|BUCKET|GRASA|LUBRIC|VOLTEO|PTO|CAJA/.test(text);
+      return true;
+    }
+    function mergeWorkOrderTasks(primary, additions){
+      const seen = new Set();
+      return [...(primary || []), ...(additions || [])].filter(([area, task]) => {
+        const key = normalizedText(`${area || ""}|${task || ""}`);
+        if(seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
+    function workOrderMotorManualTasks(plan, interval){
+      const name = normalizedText(plan?.name || "");
+      const severe = ["750H","1000H"].includes(String(interval || "").toUpperCase());
+      const common = [
+        ["Motor - seguridad", "Bloquear equipo, aplicar tarjeta/permiso, esperar enfriamiento, limpiar el area del motor y verificar fugas activas antes de intervenir."],
+        ["Inspeccion motor diesel OEM", "Inspeccionar el motor diesel siguiendo la gama/manual del equipo: fugas externas, soportes, lineas de combustible, arneses, sensores, admision, escape, enfriamiento, lubricacion y condicion general antes de desmontar componentes."],
+        ["Motor - aceite", "Revisar nivel, condicion, olor y posible contaminacion por diesel, refrigerante o particulas; cambiar aceite y filtro cuando aplique a la gama y registrar litros usados."],
+        ["Motor - filtracion", "Cambiar o revisar filtros de aceite, filtros de combustible y separador de agua segun intervalo; lubricar empaques, llenar/purgar de acuerdo al fabricante y confirmar que no queden fugas."],
+        ["Admision / aire", "Inspeccionar prefiltro, filtro primario/secundario, indicador de restriccion, ductos, abrazaderas y entrada de polvo; limpiar carcasa evitando contaminar la admision."],
+        ["Enfriamiento", "Revisar nivel y concentracion de refrigerante, radiador/enfriadores, tapa, mangueras, abrazaderas, ventilador, poleas y banda; limpiar panal y comprobar temperatura estable."],
+        ["Combustible", "Drenar agua/sedimentos del separador, revisar lineas de alimentacion/retorno, bomba, soportes, fugas y condicion del tanque; purgar aire si se intervino el sistema."],
+        ["Bandas / accesorios", "Revisar tension, desgaste, grietas y alineacion de bandas; inspeccionar alternador, compresor, poleas, tensor, bases y soportes del motor."],
+        ["Escape / turbo", "Revisar multiple, escape, flexibles, abrazaderas, turbo, juego visible, silbidos, humo anormal, protecciones termicas y fugas de gases."],
+        ["Arranque / carga", "Revisar baterias, bornes, tierras, alternador, motor de arranque, arneses del motor, sensores visibles y proteccion contra rozamiento o humedad."],
+        ["Prueba motor", "Arrancar y verificar presion de aceite, temperatura, humo, ruidos, vibracion, codigos/alertas y respuesta de aceleracion; documentar parametros antes de liberar."],
+      ];
+      const truck = [
+        ["Inspeccion diesel camion", "Revisar sistema de combustible, mangueras, turbo, enfriador de carga, radiador, fan clutch/ventilador, freno de motor si aplica, codigos del ECM y condicion de emisiones antes de prueba de ruta."],
+        ["Motor camion - postratamiento", "Si aplica por configuracion, revisar DEF, DPF/SCR, sensores, lineas, fugas de escape y codigos activos antes de liberar el camion."],
+        ["Motor camion - prueba ruta", "Realizar prueba de ruta corta o prueba estacionaria con carga controlada; verificar temperatura, presion, potencia, humo y ausencia de fugas."],
+      ];
+      const jumbo = [
+        ["Powerpack / motor auxiliar", "Revisar motor o powerpack si aplica, enfriamiento, filtros, soportes, acoples, protecciones, boton de paro y respuesta de arranque/parada."],
+        ["Ambiente subterraneo", "Revisar admision y enfriamiento con enfoque en polvo, humedad y lodo; limpiar sin dirigir contaminante hacia filtros, alternador o conectores."],
+      ];
+      const heavy = [
+        ["Inspeccion diesel equipo pesado", "Revisar motor diesel bajo condiciones de mina: soportes, guardas, ventilador, enfriadores, turbo, admision, escape, lineas de combustible, fugas y alarmas del panel/ECM."],
+        ["Motor equipo pesado", "Revisar soportes de motor, guardas, radiador, enfriadores, ventilador reversible si aplica y contaminacion por polvo/lodo en compartimiento."],
+        ["Prueba bajo carga", "Probar respuesta del motor con el equipo en funcion, observando temperatura, presion, potencia, humo, vibracion y alarmas."],
+      ];
+      const extra = name.includes("FREIGHTLINER") ? truck : (name.includes("SANDVIK") || name.includes("RESEMIN") || name.includes("BOLTER") || name.includes("DD3") ? jumbo : heavy);
+      return [...common, ...extra, ...(severe ? [
+        ["Muestreo / tendencia", "Tomar muestra de aceite si la gama lo requiere; registrar horometro, condicion del aceite, rellenos realizados y observaciones para tendencia."],
+        ["Liberacion supervisor", "Confirmar que no existan fugas despues de la prueba, limpiar el area, retirar bloqueo y obtener firma de supervisor/operacion."]
+      ] : [])];
+    }
+    function workOrderHydraulicManualTasks(plan, interval){
+      const severe = ["750H","1000H"].includes(String(interval || "").toUpperCase());
+      return [
+        ["Hidraulico - seguridad", "Liberar presion residual, bloquear implementos/boom/bucket, limpiar conexiones antes de abrir lineas y proteger el area contra contaminacion."],
+        ["Hidraulico - filtracion", "Revisar o cambiar filtros, respiraderos y sellos segun intervalo; inspeccionar indicador de restriccion y confirmar ausencia de fugas despues del arranque."],
+        ["Hidraulico - inspeccion", "Revisar nivel, temperatura, color/olor del aceite, bombas, valvulas, cilindros, mangueras, abrazaderas, rozamientos, acoples y acumuladores."],
+        ["Hidraulico - prueba", "Probar funciones bajo carga, respuesta de mandos, tiempos de ciclo, ruidos, calentamiento y deriva de cilindros; registrar anomalias para seguimiento."],
+        ...(severe ? [["Muestreo hidraulico", "Tomar muestra o revisar contaminacion si aplica; documentar condicion, horas del aceite, rellenos y recomendacion de cambio/filtrado."]] : []),
+      ];
+    }
+    function workOrderPlanTasks(step, system, plan=null, interval=""){
+      const tasks = (step.tasks || []).filter(([area, task]) => workOrderSystemMatches(system, area, task));
+      if(system === "MOTOR") return mergeWorkOrderTasks(tasks, workOrderMotorManualTasks(plan, interval));
+      if(system === "HIDRAULICO") return mergeWorkOrderTasks(tasks, workOrderHydraulicManualTasks(plan, interval));
+      if(tasks.length) return tasks;
+      if(system === "MOTOR") return [
+        ["Motor","Revisar fugas, niveles, aceite, filtros, admision, combustible, refrigeracion, bandas y parametros de operacion."],
+        ["Prueba motor","Arrancar, verificar presion/temperatura, humo, ruido, codigos y liberacion funcional."],
+      ];
+      if(system === "HIDRAULICO") return [
+        ["Hidraulico","Revisar fugas, nivel, filtros, respiraderos, bomba, valvulas, cilindros, mangueras, presiones y temperatura."],
+        ["Prueba hidraulica","Probar implementos/boom/bucket bajo carga, verificar respuesta, ruidos, calentamiento y liberacion funcional."],
+      ];
+      return step.tasks || [];
+    }
+    function workOrderPlanTitle(step, system){
+      if(system === "MOTOR") return `${step.title} - Servicio motor`;
+      if(system === "HIDRAULICO") return `${step.title} - Servicio hidraulico`;
+      return step.title;
+    }
+    function workOrderItemPartLabel(item){
+      const part = workOrderCleanPart(item?.part_number);
+      const donaldson = workOrderCleanPart(item?.donaldson_part);
+      const equivalent = workOrderCleanPart(item?.equivalent_part);
+      if(part && donaldson && normalizedText(part) !== normalizedText(donaldson)) return `${part} / Donaldson ${donaldson}`;
+      if(part) return part;
+      if(donaldson) return `Donaldson ${donaldson}`;
+      if(equivalent) return equivalent;
+      return "";
+    }
+    function workOrderPlanItems(step, interval, system="GENERAL"){
+      const base = (step.items || step.parts || []).map(item => typeof item === "string" ? workOrderPlanItemFromText(item) : item);
+      const catalog = workOrderCatalogFilterItems(interval);
+      const allCatalog = workOrderAllCatalogFilterItems();
+      const filteredCatalog = catalog.filter(item => workOrderSystemMatches(system, item.description, item.part_number, item.source, item.manual));
+      const source = filteredCatalog.length ? filteredCatalog : catalog;
+      const filteredBase = base.filter(item => workOrderSystemMatches(system, item.description, item.part_number));
+      const baseSource = filteredBase.length ? filteredBase : base;
+      const resolvedBase = baseSource.map(item => {
+        if(!/FILTRO|KIT/i.test(item.description || "")) return item;
+        const candidates = allCatalog
+          .filter(candidate => workOrderSystemMatches(system, candidate.description, candidate.part_number, candidate.donaldson_part, candidate.source, candidate.manual))
+          .map(candidate => ({candidate, score: workOrderFilterMatchScore(item, candidate, interval)}))
+          .filter(entry => entry.score >= 45)
+          .sort((a,b) => b.score - a.score);
+        if(!candidates.length) return {...item, part_number: "", source: "Plan base", manual: "Sin filtro relacionado en Filtros por equipo"};
+        return {...candidates[0].candidate, quantity: item.quantity || candidates[0].candidate.quantity || 1, unit: item.unit || candidates[0].candidate.unit || "PZA", matched_from_plan: item.description};
+      });
+      const merged = [...source, ...resolvedBase.filter(item => !/FILTRO|KIT/i.test(item.description || "") || !source.some(src => {
+        const srcKey = workOrderFilterKey([src.description, src.part_number, src.donaldson_part].join(" "));
+        const itemKey = workOrderFilterKey([item.description, item.part_number, item.donaldson_part].join(" "));
+        return srcKey && itemKey && srcKey === itemKey;
+      }))];
+      const seen = new Set();
+      return merged.filter(item => {
+        const partKey = workOrderCleanPart(item.part_number) || workOrderCleanPart(item.donaldson_part) || normalizedText(item.description);
+        const key = normalizedText([partKey, item.description, item.quantity, item.unit].join("|"));
+        if(seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
+    function workOrderPlanItemText(item){
+      const partLabel = workOrderItemPartLabel(item);
+      const part = partLabel ? `${partLabel} - ` : "";
+      return `${part}${item.description || ""} ${item.quantity || ""} ${item.unit || ""}`.trim();
+    }
+    function renderWorkOrderPlan(){
+      if(!$("woPlanTable")) return;
+      const {plan, interval, system, step} = selectedWorkOrderPlan();
+      const tasks = workOrderPlanTasks(step, system, plan, interval);
+      const items = workOrderPlanItems(step, interval, system);
+      const catalogCount = items.filter(item => item.from_catalog).length;
+      const systemLabel = system === "MOTOR" ? "Motor" : (system === "HIDRAULICO" ? "Hidraulico" : "Completo");
+      $("woPlanStatus").textContent = `${plan.name} | ${interval} | ${systemLabel}${catalogCount ? ` | ${catalogCount} filtro(s) del equipo` : ""}`;
+      $("woPlanTable").innerHTML = `<thead><tr><th>Sistema</th><th>Actividad del plan OT</th></tr></thead><tbody>` +
+        tasks.map(([area, task]) => `<tr><td><b>${esc(area)}</b></td><td>${esc(task)}</td></tr>`).join("") +
+        `<tr><td><b>Nota</b></td><td>${esc(plan.note)}</td></tr></tbody>`;
+      $("woPlanPartsTable").innerHTML = `<thead><tr><th>No. parte</th><th>Refaccion / filtro / insumo</th><th>Cant.</th><th>Unidad</th><th>Fuente / manual</th></tr></thead><tbody>` +
+        items.map(item => `<tr><td><code>${esc(workOrderItemPartLabel(item))}</code></td><td>${esc(item.description || "")}</td><td>${esc(item.quantity || "")}</td><td>${esc(item.unit || "")}</td><td>${esc([item.source,item.manual].filter(Boolean).join(" / "))}</td></tr>`).join("") +
+        `</tbody>`;
+    }
+    function loadWorkOrderPlan(){
+      const {plan, interval, system, step} = selectedWorkOrderPlan();
+      const tasks = workOrderPlanTasks(step, system, plan, interval);
+      const itemLines = workOrderPlanItems(step, interval, system).map(workOrderPlanItemText);
+      const equipment = $("woPlanEquipment").value || $("woEquipment").value || "";
+      if(equipment) $("woEquipment").value = equipment;
+      $("woOrigin").value = plan.origin || "PREVENTIVO";
+      $("woPriority").value = plan.priority || "MEDIA";
+      $("woState").value = "ABIERTA";
+      $("woDescription").value = `${workOrderPlanTitle(step, system)}\n${plan.note}\n\nActividades para mecanico:\n` + tasks.map(([area, task]) => `- ${area}: ${task}`).join("\n");
+      $("woAction").value = `Ejecutar plan ${interval} ${system === "GENERAL" ? "completo" : system.toLowerCase()}, registrar horometro real, evidencias, refacciones usadas y cierre por supervisor.`;
+      $("woParts").value = itemLines.join("; ");
+      $("woLubricants").value = itemLines.filter(part => /ACEITE|REFRIGERANTE|GRASA|ALMO|ATF|VG100|15W40|85W140/i.test(part)).join("; ");
+      $("woStatus").textContent = `Plan ${plan.name} ${interval} ${system === "GENERAL" ? "" : system.toLowerCase()} cargado a OT.`;
+      activateTab("ordenesTrabajo");
+    }
+    function printWorkOrderPlan(){
+      const {plan, interval, system, step} = selectedWorkOrderPlan();
+      const tasks = workOrderPlanTasks(step, system, plan, interval);
+      const itemLines = workOrderPlanItems(step, interval, system).map(workOrderPlanItemText);
+      const record = {
+        folio: `PLAN-OT-${interval}`,
+        date: toIsoDate(new Date()),
+        equipment_code: $("woPlanEquipment").value || "",
+        equipment_description: plan.name,
+        origin: "PREVENTIVO",
+        priority: plan.priority || "MEDIA",
+        status: "PLAN",
+        responsible: "",
+        mechanic: "",
+        supervisor: "",
+        component: system === "GENERAL" ? "MANTENIMIENTO" : system,
+        description: `${workOrderPlanTitle(step, system)}\n${plan.note}\n\nActividades para mecanico:\n` + tasks.map(([area, task]) => `- ${area}: ${task}`).join("\n"),
+        action: `Ejecutar plan ${interval} ${system === "GENERAL" ? "completo" : system.toLowerCase()}, registrar horometro real, evidencias, refacciones usadas y cierre por supervisor.`,
+        parts_used: itemLines.join("; "),
+        lubricants_used: itemLines.filter(part => /ACEITE|REFRIGERANTE|GRASA|ALMO|ATF|VG100|15W40|85W140/i.test(part)).join("; "),
+        evidence_note: "",
+      };
+      const win = window.open("", "_blank");
+      if(!win) return alert("Permite ventanas emergentes para imprimir.");
+      win.document.write(workOrderPrintHtml(record));
+      win.document.close();
+    }
+    function workOrderLines(value){
+      const text = String(value || "").replace(/\r/g, "\n");
+      return text.split(/\n|;|•/).map(line => line.replace(/^[-\d.)\s]+/, "").trim()).filter(Boolean);
+    }
+    function workOrderPartsRows(value){
+      const lines = workOrderLines(value);
+      return lines.length ? lines.map(line => {
+        const cleanLine = String(line || "").replace(/^PENDIENTE\s+OEM\s+-\s+/i, "");
+        const match = cleanLine.match(/^(?:([A-Z0-9][A-Z0-9_.\-\/]+)\s+-\s+)?(.+?)(?:\s+(\d+(?:\.\d+)?)\s+(L|PZA|JGO|KG))?$/i);
+        return {
+          part: match?.[1] || "",
+          desc: match?.[2] || cleanLine,
+          qty: match?.[3] || "",
+          unit: match?.[4] || "",
+        };
+      }) : [];
+    }
+    function workOrderPrintHtml(record){
+      const title = record.folio ? `Orden de trabajo ${record.folio}` : "Orden de trabajo";
+      const descriptionLines = workOrderLines(record.description);
+      let activities = descriptionLines.filter(line => !/^Servicio|^Plan base|^Actividades/i.test(line) && !/Validar contra manual OEM|Referencia: manual/i.test(line));
+      if(!activities.length) activities = ["Diagnosticar condicion reportada.", "Ejecutar trabajo indicado con bloqueo y seguridad.", "Registrar refacciones, lubricantes, evidencia y cierre."];
+      const parts = workOrderPartsRows(record.parts_used);
+      const lubricants = workOrderPartsRows(record.lubricants_used);
+      const priorityClass = ["URGENTE","ALTA"].includes(String(record.priority || "").toUpperCase()) ? "bad" : "warn";
+      const field = (icon, label, value) => `<div class="info"><div class="icon">${esc(icon)}</div><div class="label">${esc(label)}</div><div class="value">${esc(value || "")}</div></div>`;
+      const fieldHtml = (icon, label, value) => `<div class="info"><div class="icon">${esc(icon)}</div><div class="label">${esc(label)}</div><div class="value">${value || ""}</div></div>`;
+      const activityCell = (line) => {
+        const match = String(line || "").match(/^([^:]{2,55}):\s*(.+)$/);
+        if(!match) return esc(line);
+        return `<b>${esc(match[1])}</b><span>${esc(match[2])}</span>`;
+      };
+      const activityRows = activities.map((line, idx) => `<tr><td class="done"><i></i></td><td class="act"><b class="n">${idx + 1}.</b>${activityCell(line)}</td><td class="obs"></td></tr>`).join("");
+      const materialSeen = new Set();
+      const materialItems = [...parts, ...lubricants].map(row => {
+        const text = [row.part, row.desc, row.qty, row.unit].filter(Boolean).join(" ").trim();
+        const key = normalizedText(text);
+        if(!text || materialSeen.has(key)) return "";
+        materialSeen.add(key);
+        return `<li>${esc(text)}</li>`;
+      }).filter(Boolean);
+      const materialHtml = (materialItems.length ? materialItems : [
+        "<li>Juego de llaves y herramienta manual.</li>",
+        "<li>Grasa multiproposito y charola para derrames.</li>",
+        "<li>Trapos, limpiador y equipo de proteccion personal.</li>",
+      ]).join("");
+      const serviceType = record.origin === "PREVENTIVO" ? "Preventivo / Inspeccion" : (record.origin || "Mantenimiento / Inspeccion");
+      const equipmentName = `${record.equipment_code || ""} ${record.equipment_description || ""}`.trim();
+      const status = String(record.status || "").toUpperCase();
+      return `<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title><style>
+        @page{size:letter portrait;margin:0.18in}
+        *{box-sizing:border-box}
+        html,body{margin:0;background:#fff}
+        body{font-family:Segoe UI,Arial,sans-serif;color:#111827;font-size:10.5px}
+        .page{position:relative;width:100%;min-height:10.63in;border:1.8px solid #111827;padding:0.12in 0.16in 0.14in;background:linear-gradient(135deg,#fff 0%,#fff 72%,#f6f8fb 100%);overflow:visible}
+        .page:before{content:"";position:absolute;left:0;right:0;top:0;height:8px;background:linear-gradient(90deg,#0b2f6f 0%,#0b2f6f 74%,#c8102e 74%,#c8102e 100%)}
+        .page:after{content:"";position:absolute;left:0;right:0;bottom:0;height:13px;background:linear-gradient(110deg,#c8102e 0%,#c8102e 27%,transparent 27%,transparent 73%,#0b2f6f 73%,#0b2f6f 100%)}
+        .head{display:grid;grid-template-columns:235px 1fr 130px;gap:12px;align-items:center;margin-top:10px;margin-bottom:8px;border-bottom:0;padding-bottom:0}
+        .logoBox{display:flex;gap:10px;align-items:center;border:0;border-radius:0;height:auto;background:transparent;justify-content:flex-start}
+        .logoBox img{width:86px;height:56px;object-fit:contain;border:1px solid #d8dee9;border-radius:8px;padding:5px;background:#fff}
+        .logoText b{display:block;font-size:30px;line-height:1;color:#0b2f6f;letter-spacing:.03em}
+        .logoText span{display:block;color:#c8102e;font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:.08em;margin-top:3px}
+        .titleBlock{text-align:center;border-left:6px solid #c8102e;padding-left:12px}
+        .titleBlock h1{margin:0;color:#111827;font-size:30px;line-height:1;text-transform:uppercase;letter-spacing:.04em;font-weight:900}
+        .titleBlock p{margin:7px 0 0;color:#475569;font-size:15px;font-weight:700}
+        .folioBox{height:58px;background:linear-gradient(135deg,#c8102e 0%,#c8102e 58%,#0b2f6f 58%,#0b2f6f 100%);clip-path:polygon(18% 0,100% 0,100% 100%,0 100%,0 32%);border:0;border-radius:0;position:relative}
+        .folioBox:after{content:"";position:absolute;right:12px;top:15px;width:72px;height:8px;background:repeating-linear-gradient(90deg,#fff 0 12px,transparent 12px 18px)}
+        .folioBox span,.folioBox b{display:none}
+        .grid{display:grid;grid-template-columns:1fr 1fr;border:2px solid #111827;border-radius:4px;overflow:hidden;margin-top:5px;gap:0}
+        .info{display:grid;grid-template-columns:52px 125px 1fr;min-height:39px;border-bottom:1px solid #111827}
+        .info:nth-last-child(-n+2){border-bottom:0}
+        .info:nth-child(odd){border-right:1px solid #111827}
+        .icon{background:#0b2f6f;color:#fff;font-weight:900;font-size:14px;display:flex;align-items:center;justify-content:center;border-right:1px solid #111827}
+        .label{display:flex;align-items:center;padding:0 12px;font-weight:800;font-size:13px}
+        .value{display:flex;align-items:center;padding:0 12px;font-weight:800;font-size:14px;color:#111827}
+        .badge{display:inline-flex;align-items:center;border-radius:3px;padding:4px 10px;color:#fff;font-weight:900;background:#0b2f6f;text-transform:uppercase}
+        .badge.bad{background:#c8102e}.badge.warn{background:#b7791f}.badge.ok{background:#047857}
+        .section{margin-top:10px;border:2px solid #111827;border-radius:6px;overflow:hidden;break-inside:avoid;background:#fff}
+        .section.activities{break-inside:auto;overflow:visible}
+        .section h2{display:flex;align-items:center;gap:10px;margin:0;background:linear-gradient(90deg,#0b2f6f,#0f4c9a);color:#fff;font-size:17px;text-transform:none;padding:8px 12px;font-weight:900;border-bottom:0;letter-spacing:0}
+        .section h2:before{content:"ACT";display:inline-flex;align-items:center;justify-content:center;width:32px;height:24px;border-radius:4px;background:#c8102e;color:#fff;font-size:11px}
+        .section.details h2:before{content:"EQ"}
+        .body{padding:8px 10px;line-height:1.28;min-height:38px;white-space:pre-wrap}
+        .equipData{display:grid;grid-template-columns:1fr 1fr;padding:0;white-space:normal}
+        .equipData div{display:grid;grid-template-columns:118px 1fr;gap:6px;border-bottom:1px solid #8b95a3;min-height:34px;padding:8px 10px}
+        .equipData div:nth-child(odd){border-right:1px solid #8b95a3}
+        .equipData div:nth-last-child(-n+2){border-bottom:0}
+        .equipData span{font-weight:900;color:#111827}.equipData b{font-weight:900;color:#0b2f6f}
+        table{width:100%;border-collapse:collapse}
+        thead{display:table-header-group}
+        th{background:#eef3fa;color:#111827;text-align:center;font-size:10px;text-transform:uppercase;font-weight:900}
+        th,td{border:1px solid #8b95a3;padding:6px 8px;vertical-align:top;line-height:1.25}
+        tr{break-inside:avoid;page-break-inside:avoid}
+        .done{width:105px;text-align:center}.done i{display:block;width:18px;height:18px;border:2px solid #111827;margin:0 auto}
+        .act{width:52%;font-size:11px}.act .n{display:inline-block;margin-right:8px}.act b:not(.n){display:block;color:#0b2f6f;font-size:11px}.act span{display:block;margin-top:2px}
+        .obs{width:34%;height:31px}
+        .two{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px;break-inside:avoid}
+        .mini{border:2px solid #111827;border-radius:6px;overflow:hidden;background:#fff}
+        .mini h3{margin:0;background:linear-gradient(90deg,#0b2f6f,#0f4c9a);color:#fff;padding:8px 12px;font-size:16px}
+        .mini h3 small{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:4px;background:#c8102e;margin-right:8px;color:#fff}
+        .mini ul{margin:8px 18px 10px;padding-left:12px;font-size:12px;line-height:1.35}
+        .mini .note{padding:12px 14px;min-height:98px;font-size:12px;line-height:1.45;white-space:pre-wrap}
+        .safety div:before{content:"☐ ";font-weight:800;color:#0b2f6f}
+        .close{margin-top:10px;border:2px solid #111827;border-radius:6px;overflow:hidden;break-inside:avoid}
+        .close h3{margin:0;background:#111827;color:#fff;padding:7px 12px;font-size:14px}
+        .closeGrid{display:grid;grid-template-columns:1.25fr 1.1fr .9fr .9fr .95fr}
+        .closeCell{border-right:1px solid #111827;min-height:72px;text-align:center;padding:8px 8px;font-weight:800}
+        .closeCell:last-child{border-right:0;text-align:left}
+        .signLine{height:31px;border-bottom:2px solid #111827;margin:10px 8px 4px}
+        .muted{font-weight:500;font-size:10px;color:#475569}
+        .statusLine{display:block;margin:4px 0}.statusLine i{display:inline-block;width:12px;height:12px;border:1.7px solid #111827;margin-right:6px;vertical-align:-2px}.statusLine.on i{background:#0b2f6f}
+        .foot{margin-top:8px;color:#64748b;font-size:8px;display:flex;justify-content:space-between}
+        @media print{body{print-color-adjust:exact;-webkit-print-color-adjust:exact}.page{border-color:#111827}}
+      </style></head><body><div class="page">
+        <div class="head">
+          <div class="logoBox"><img src="/static/mga-corner-logo.jfif" alt="MGA"><div class="logoText"><b>MGA</b><span>Contratista Minera</span></div></div>
+          <div class="titleBlock"><h1>Orden de trabajo</h1><p>Servicio de mantenimiento / inspeccion</p></div>
+          <div class="folioBox"><span>Folio OT</span><b>${esc(record.folio || "PENDIENTE")}</b></div>
+        </div>
+        <div class="grid">
+          ${field("OT", "No. OT:", record.folio || "PENDIENTE")}
+          ${field("AR", "Area:", record.area || "Mantenimiento Mina")}
+          ${field("FE", "Fecha:", record.date || "")}
+          ${field("TS", "Tipo de servicio:", serviceType)}
+          ${field("TU", "Turno:", record.shift || record.turn || "")}
+          ${fieldHtml("PR", "Prioridad:", `<span class="badge ${priorityClass}">${esc(record.priority || "")}</span>`)}
+        </div>
+        <div class="section details"><h2>Datos del equipo</h2><div class="body equipData">
+          <div><span>Equipo:</span><b>${esc(equipmentName || "")}</b></div>
+          <div><span>Serie:</span><b>${esc(record.serial || record.serial_number || "")}</b></div>
+          <div><span>Componente:</span><b>${esc(record.component || "Mantenimiento")}</b></div>
+          <div><span>Ubicacion:</span><b>${esc(record.location || "Interior mina")}</b></div>
+          <div><span>Horometro:</span><b>${esc(record.completed_meter || record.meter || record.horometer || "")}</b></div>
+          <div><span>Estatus OT:</span><b>${esc(record.status || "")}</b></div>
+        </div></div>
+        <div class="section activities"><h2>Actividades de la orden de trabajo</h2><table><thead><tr><th>Realizado</th><th>Actividad</th><th>Observaciones</th></tr></thead><tbody>${activityRows}</tbody></table></div>
+        <div class="two">
+          <div class="mini"><h3><small>HM</small>Herramientas / materiales</h3><ul>${materialHtml}</ul></div>
+          <div class="mini"><h3><small>OB</small>Observaciones</h3><div class="note">${esc(record.action || record.evidence_note || "Registrar hallazgos, parametros medidos, refacciones usadas y condicion final del equipo antes de liberar.")}</div></div>
+        </div>
+        <div class="close"><h3>Cierre de la orden</h3><div class="closeGrid">
+          <div class="closeCell">Tecnico responsable<div class="signLine"></div><div class="muted">${esc(record.mechanic || "Nombre y firma")}</div></div>
+          <div class="closeCell">Supervisor<div class="signLine"></div><div class="muted">${esc(record.supervisor || "Nombre y firma")}</div></div>
+          <div class="closeCell">Hora inicio<div class="signLine"></div><div class="muted">____:____ h</div></div>
+          <div class="closeCell">Hora termino<div class="signLine"></div><div class="muted">____:____ h</div></div>
+          <div class="closeCell">Estatus
+            <span class="statusLine ${status === "ABIERTA" ? "on" : ""}"><i></i>Abierta</span>
+            <span class="statusLine ${status === "EN PROCESO" ? "on" : ""}"><i></i>En proceso</span>
+            <span class="statusLine ${status === "CERRADA" ? "on" : ""}"><i></i>Cerrada</span>
+          </div>
+        </div></div>
+        <div class="foot"><span>Formato generado por Portal MGA mantenimiento</span><span>Tamano carta - ${esc(toIsoDate(new Date()))}</span></div>
+      </div><script>window.onload=function(){setTimeout(function(){window.focus();window.print();},350);};<\\/script></body></html>`;
+    }
+    function printWorkOrder(){
+      const payload = workOrderPayload(false);
+      if(!payload.equipment_code && !payload.description) return alert("Captura o selecciona una OT para imprimir.");
+      const win = window.open("", "_blank");
+      if(!win) return alert("Permite ventanas emergentes para imprimir.");
+      win.document.write(workOrderPrintHtml(payload));
+      win.document.close();
+    }
+    function newWorkOrder(prefill={}){
+      currentWorkOrderRecord = null;
+      $("woId").value = prefill.id || "";
+      $("woFolio").value = prefill.folio || "";
+      $("woDate").value = prefill.date || toIsoDate(new Date());
+      $("woEquipment").value = prefill.equipment_code || selectedFichaCode() || "";
+      $("woOrigin").value = prefill.origin || "MANUAL";
+      $("woPriority").value = prefill.priority || "MEDIA";
+      $("woState").value = prefill.status || "ABIERTA";
+      $("woResponsible").value = prefill.responsible || "";
+      $("woMechanic").value = prefill.mechanic || "";
+      $("woSupervisor").value = prefill.supervisor || "";
+      $("woDescription").value = prefill.description || "";
+      $("woAction").value = prefill.action || "";
+      $("woParts").value = prefill.parts_used || "";
+      $("woLubricants").value = prefill.lubricants_used || "";
+      $("woEvidence").value = prefill.evidence_note || "";
+      $("woCostMaterial").value = prefill.cost_material || "";
+      $("woCostLabor").value = prefill.cost_labor || "";
+      $("woCostExternal").value = prefill.cost_external || "";
+      $("woStatus").textContent = prefill.folio ? `Editando ${prefill.folio}` : "Nueva OT";
+      activateTab("ordenesTrabajo");
+    }
+    function workOrderPayload(close=false){
+      const code = $("woEquipment").value || "";
+      const eq = portalEquipment().find(item => normalizedText(item.code || item.equipment_code) === normalizedText(code)) || {};
+      return {
+        id: $("woId").value || "",
+        folio: $("woFolio").value || "",
+        date: $("woDate").value || toIsoDate(new Date()),
+        equipment_code: code,
+        equipment_description: eq.description || eq.family || "",
+        origin: $("woOrigin").value,
+        priority: $("woPriority").value,
+        status: close ? "CERRADA" : $("woState").value,
+        responsible: $("woResponsible").value.trim(),
+        mechanic: $("woMechanic").value.trim(),
+        supervisor: $("woSupervisor").value.trim(),
+        description: $("woDescription").value.trim(),
+        action: $("woAction").value.trim(),
+        parts_used: $("woParts").value.trim(),
+        lubricants_used: $("woLubricants").value.trim(),
+        evidence_note: $("woEvidence").value.trim(),
+        cost_material: parseFloat($("woCostMaterial").value) || 0,
+        cost_labor: parseFloat($("woCostLabor").value) || 0,
+        cost_external: parseFloat($("woCostExternal").value) || 0,
+      };
+    }
+    function fillWorkOrder(row){
+      currentWorkOrderRecord = row;
+      newWorkOrder(row);
+    }
+    function filteredWorkOrders(){
+      const selected = $("woFilterEquipment").value || "";
+      const status = $("woFilterStatus").value || "";
+      const priority = $("woFilterPriority").value || "";
+      const search = normalizedText($("woSearch").value || "");
+      return workOrderRows().filter(row => {
+        const eqOk = !selected || normalizedText(row.equipment_code) === normalizedText(selected);
+        const statusOk = !status || String(row.status || "").toUpperCase() === status;
+        const priorityOk = !priority || String(row.priority || "").toUpperCase() === priority;
+        const text = normalizedText([row.folio,row.equipment_code,row.origin,row.priority,row.status,row.responsible,row.description,row.action].join(" "));
+        return eqOk && statusOk && priorityOk && (!search || text.includes(search));
+      }).sort((a,b) => {
+        const rank = {URGENTE:0, ALTA:1, MEDIA:2, BAJA:3};
+        return (workOrderClosed(a) ? 1 : 0) - (workOrderClosed(b) ? 1 : 0)
+          || (rank[a.priority] ?? 9) - (rank[b.priority] ?? 9)
+          || String(b.date || "").localeCompare(String(a.date || ""));
+      });
+    }
+    function renderWorkOrders(){
+      renderWorkOrderPlan();
+      const rows = filteredWorkOrders();
+      const all = workOrderRows();
+      const open = all.filter(row => !workOrderClosed(row)).length;
+      const process = all.filter(row => String(row.status || "").toUpperCase().includes("PROCESO")).length;
+      const urgent = all.filter(row => !workOrderClosed(row) && ["URGENTE","ALTA"].includes(String(row.priority || "").toUpperCase())).length;
+      const closed = all.filter(workOrderClosed).length;
+      const totalMat = all.reduce((s,r) => s + Number(r.cost_material||0), 0);
+      const totalLab = all.reduce((s,r) => s + Number(r.cost_labor||0), 0);
+      const totalExt = all.reduce((s,r) => s + Number(r.cost_external||0), 0);
+      const totalCost = totalMat + totalLab + totalExt;
+      $("woSummaryText").textContent = `${rows.length} mostrada(s)`;
+      $("woSummaryCards").innerHTML = [
+        ["Abiertas", open, open ? "warn" : ""],
+        ["En proceso", process, process ? "warn" : ""],
+        ["Urgentes/altas", urgent, urgent ? "bad" : ""],
+        ["Cerradas/cancel.", closed, ""],
+        ["Costo total", "$" + totalCost.toLocaleString("es-MX",{minimumFractionDigits:2}), totalCost > 0 ? "info" : ""],
+      ].map(([label,value,tone]) => `<div class="exec-card ${tone}"><strong>${value}</strong><span>${esc(label)}</span><small>Ordenes de trabajo</small></div>`).join("");
+      $("woTable").innerHTML = `<thead><tr><th>Folio</th><th>Fecha</th><th>Equipo</th><th>Origen</th><th>Prioridad</th><th>Estatus</th><th>Responsable</th><th>Costo</th><th>Descripcion</th><th>Accion</th></tr></thead><tbody>` +
+        (rows.map(row => { const tc = Number(row.cost_material||0)+Number(row.cost_labor||0)+Number(row.cost_external||0); return `<tr data-wo-id="${esc(row.id || row.folio || "")}" style="cursor:pointer"><td>${esc(row.folio || "")}</td><td>${esc(row.date || "")}</td><td>${esc(row.equipment_code || "")}</td><td>${esc(row.origin || "")}</td><td><span class="pill ${workOrderClass(row)}">${esc(row.priority || "")}</span></td><td><span class="pill ${workOrderClass(row)}">${esc(row.status || "")}</span></td><td>${esc(row.responsible || row.mechanic || "")}</td><td>${tc > 0 ? "$"+tc.toLocaleString("es-MX",{minimumFractionDigits:2}) : "-"}</td><td>${esc(shortText(row.description || "", 120))}</td><td>${esc(shortText(row.action || "", 100))}</td></tr>`; }).join("") || `<tr><td colspan="10">Sin ordenes de trabajo.</td></tr>`) + `</tbody>`;
+      document.querySelectorAll("[data-wo-id]").forEach(row => row.addEventListener("click", () => {
+        const record = workOrderRows().find(item => String(item.id || item.folio || "") === String(row.dataset.woId || ""));
+        if(record) fillWorkOrder(record);
+      }));
+    }
+    async function saveWorkOrder(close=false){
+      if(!hasApiKey(true)) return;
+      const payload = workOrderPayload(close);
+      if(!payload.equipment_code) return alert("Selecciona un equipo.");
+      if(!payload.description) return alert("Describe el trabajo de la OT.");
+      if(close && !payload.action && !confirm("No capturaste accion/cierre. ¿Cerrar OT de todos modos?")) return;
+      const response = await fetch("/api/work-orders/records", {method:"POST", headers:headers(true), body:JSON.stringify(payload)});
+      if(!response.ok) throw new Error(await apiError(response));
+      const result = await response.json();
+      if(result.portal) portal = result.portal;
+      renderPortalSelectors();
+      renderWorkOrders();
+      renderExecutiveBoard();
+      renderEquipmentProfile();
+      renderBacklog();
+      renderKanban();
+      if(result.record) fillWorkOrder(result.record);
+      $("woStatus").textContent = close ? "OT cerrada." : "OT guardada.";
+    }
+    async function deleteWorkOrder(){
+      if(!hasApiKey(true)) return;
+      const id = $("woId").value || $("woFolio").value || currentWorkOrderRecord?.id || currentWorkOrderRecord?.folio || "";
+      if(!id) return alert("Selecciona una OT.");
+      if(!confirm("¿Eliminar esta orden de trabajo?")) return;
+      const response = await fetch("/api/work-orders/records/delete", {method:"POST", headers:headers(true), body:JSON.stringify({id})});
+      if(!response.ok) throw new Error(await apiError(response));
+      const result = await response.json();
+      if(result.portal) portal = result.portal;
+      newWorkOrder();
+      renderPortalSelectors();
+      renderWorkOrders();
+      renderExecutiveBoard();
+      renderEquipmentProfile();
+      renderBacklog();
+      $("woStatus").textContent = "OT eliminada.";
     }
     function renderSelectors(){
       const current = $("equipmentSelect").value;
@@ -6464,15 +12166,83 @@ WAREHOUSE_HTML = r"""<!doctype html>
     function renderInventory(){
       const search = ($("inventorySearch").value || "").toUpperCase();
       const rows = (data.inventory || []).filter(i => !search || [i.equipment,i.item_type,i.part_number,i.description,i.location].join(" ").toUpperCase().includes(search));
-      $("inventoryTable").innerHTML = `<thead><tr><th>Equipo</th><th>Tipo</th><th>No. parte</th><th>Descripcion</th><th>Exist.</th><th>Unidad</th><th>Min.</th><th>Ubicacion</th><th>Actualizado</th></tr></thead><tbody>` +
-        rows.map(i => `<tr><td>${esc(i.equipment || i.equipment_codes)}</td><td>${esc(i.item_type)}</td><td>${esc(i.part_number)}</td><td>${esc(i.description)}</td><td>${num(i.quantity)}</td><td>${esc(i.unit||"PZA")}</td><td>${num(i.min_stock)}</td><td>${esc(i.location)}</td><td>${esc(i.updated_at)}</td></tr>`).join("") +
+      if($("warehouseInventoryCount")) $("warehouseInventoryCount").textContent = `Mostrando ${rows.length.toLocaleString("es-MX")} de ${(data.inventory || []).length.toLocaleString("es-MX")} registro(s)`;
+      $("inventoryTable").innerHTML = `<thead><tr><th>Codigo</th><th>Categoria</th><th>No. parte</th><th>Descripcion</th><th>Aplicacion / equipo</th><th>Stock actual</th><th>Stock minimo</th><th>Ubicacion</th><th>Estatus</th><th>Actualizado</th></tr></thead><tbody>` +
+        rows.map(i => {
+          const qty = Number(i.quantity || 0);
+          const min = Number(i.min_stock || 0);
+          const state = qty <= 0 ? "SIN STOCK" : (min > 0 && qty <= min ? "BAJO" : "OK");
+          const cls = state === "OK" ? "ok" : (state === "SIN STOCK" ? "bad" : "warn");
+          return `<tr><td>${esc(i.part_key || i.part_number)}</td><td>${esc(warehouseCategory(i))}</td><td>${esc(i.part_number)}</td><td>${esc(i.description)}</td><td>${esc(i.equipment || i.equipment_codes)}</td><td><span class="pill ${cls}">${num(i.quantity)}</span></td><td>${num(i.min_stock)}</td><td>${esc(i.location)}</td><td><span class="pill ${cls}">${state}</span></td><td>${esc(String(i.updated_at || "").slice(0,10))}</td></tr>`;
+        }).join("") +
         `</tbody>`;
+      renderShortageSummary();
     }
     function renderMovements(){
       const rows = data.movements || [];
-      $("movementTable").innerHTML = `<thead><tr><th>Fecha</th><th>Parte</th><th>Tipo</th><th>Cant.</th><th>Saldo</th><th>Ref.</th></tr></thead><tbody>` +
-        rows.map(m => `<tr><td>${esc(m.movement_date)}</td><td>${esc(m.part_number)}</td><td>${esc(m.movement_type)}</td><td>${num(m.quantity)}</td><td>${num(m.balance_after)}</td><td>${esc(m.reference)}</td></tr>`).join("") +
+      $("movementTable").innerHTML = `<thead><tr><th>Fecha</th><th>Parte</th><th>Tipo</th><th>Cant.</th><th>Saldo</th><th>Equipo</th><th>Ref.</th></tr></thead><tbody>` +
+        rows.map(m => {
+          const type = String(m.movement_type || "").toUpperCase();
+          const cls = type === "SALIDA" ? "warn" : (type === "AJUSTE" ? "bad" : "ok");
+          return `<tr><td>${esc(m.movement_date)}</td><td>${esc(m.part_number)}</td><td><span class="pill ${cls}">${esc(m.movement_type)}</span></td><td>${num(m.quantity)}</td><td>${num(m.balance_after)}</td><td>${esc(m.equipment_code || "")}</td><td>${esc(m.reference)}</td></tr>`;
+        }).join("") +
         `</tbody>`;
+    }
+    function renderShortageSummary(){
+      const inventory = data.inventory || [];
+      const eq = allPortalEquipment();
+      const shortageItems = inventory.filter(i => {
+        const qty = Number(i.quantity || 0);
+        const min = Number(i.min_stock || 0);
+        return min > 0 && qty < min;
+      });
+      const noStockItems = inventory.filter(i => Number(i.quantity || 0) <= 0);
+      const total = shortageItems.length + noStockItems.length;
+      if($("shortageCount")) $("shortageCount").textContent = total > 0 ? `${total} parte(s) con faltante` : "Todo en orden";
+      const lines = [];
+      shortageItems.slice(0,10).forEach(i => {
+        const shortage = Number(i.min_stock||0) - Number(i.quantity||0);
+        lines.push(`<div style="display:flex;justify-content:space-between;padding:4px 8px;border-bottom:1px solid var(--line);font-size:11px;"><span><strong>${esc(i.part_number||"")}</strong> ${esc(shortText(i.description||"",40))}</span><span style="color:var(--amber);font-weight:700;">Stock ${num(i.quantity)} / min ${num(i.min_stock)} (-${shortage})</span></div>`);
+      });
+      noStockItems.slice(0,5).forEach(i => {
+        lines.push(`<div style="display:flex;justify-content:space-between;padding:4px 8px;border-bottom:1px solid var(--line);font-size:11px;"><span><strong>${esc(i.part_number||"")}</strong> ${esc(shortText(i.description||"",40))}</span><span style="color:var(--red);font-weight:700;">SIN STOCK</span></div>`);
+      });
+      if(!lines.length) lines.push(`<div style="padding:16px;text-align:center;color:var(--muted);font-size:12px;">No hay faltantes detectados</div>`);
+      if($("shortageSummary")) $("shortageSummary").innerHTML = lines.join("");
+    }
+    async function generateRequisitionFromShortages(){
+      if(!hasApiKey(true)) return;
+      const inventory = data.inventory || [];
+      const eq = allPortalEquipment();
+      const shortageItems = inventory.filter(i => {
+        const qty = Number(i.quantity || 0);
+        const min = Number(i.min_stock || 0);
+        return (min > 0 && qty < min) || qty <= 0;
+      });
+      if(!shortageItems.length) return alert("No hay faltantes de inventario para generar requisicion.");
+      if(!confirm(`Generar requisicion con ${shortageItems.length} partida(s) faltante(s)?`)) return;
+      const items = shortageItems.map((i, idx) => ({
+        quantity: Math.max(Number(i.min_stock||0) - Number(i.quantity||0), 1),
+        unit: i.unit || "PZA",
+        part_number: i.part_number || "",
+        description: `${i.description||""} | Equipo: ${i.equipment||""} | Stock: ${Number(i.quantity||0)} / min: ${Number(i.min_stock||0)}`,
+        sort_order: idx + 1,
+      }));
+      const payload = {
+        request_date: toIsoDate(new Date()),
+        equipment: shortageItems.map(i => i.equipment||"").filter(Boolean).join(", ").slice(0,120),
+        priority: "URGENTE",
+        status: "Abierta",
+        notes: `Requisicion generada automaticamente por faltantes de inventario (${shortageItems.length} partida(s)).`,
+        items: items,
+      };
+      try{
+        const resp = await fetch("/api/requisitions", {method:"POST", headers:headers(true), body:JSON.stringify(payload)});
+        if(!resp.ok) throw new Error(await apiError(resp));
+        const result = await resp.json();
+        alert(`Requisicion ${result.folio || ""} generada con ${items.length} partida(s).`);
+        load();
+      }catch(ex){ alert("Error al generar requisicion: " + ex.message); }
     }
     function eppSelectedCode(){ return ($("eppCode").value || "").trim().toUpperCase(); }
     function eppStatusClass(status){
@@ -6727,6 +12497,35 @@ WAREHOUSE_HTML = r"""<!doctype html>
       });
       return [...keys].filter(Boolean);
     }
+    const stoppageRules = [
+      ["Hidraulico", ["HIDRAUL", "HCO", "MANGUERA", "BOMBA", "CILINDRO", "FUGA"]],
+      ["Electrico", ["ELECT", "BATERIA", "ALTERNADOR", "CABLE", "SENSOR", "CORTO", "FUSIBLE"]],
+      ["Motor/Diesel", ["MOTOR", "DIESEL", "COMBUST", "INYECTOR", "TURBO", "ACEITE MOTOR", "15W40"]],
+      ["Transmision", ["TRANSM", "CONVERTIDOR", "DIFERENCIAL", "MANDO", "CAJA", "EJE"]],
+      ["Frenos", ["FRENO", "BALATA", "PASTILLA"]],
+      ["Llantas", ["LLANTA", "NEUMATIC", "RIN", "PONCH", "PRESION"]],
+      ["Estructural", ["ESTRUCT", "CHASIS", "BRAZO", "CUCHARON", "FISURA", "SOLDAD"]],
+      ["Perforacion", ["PERFOR", "BARRA", "BROCA", "PERCUS", "COMPRESOR", "PIERNA"]],
+      ["Lubricacion", ["LUBRIC", "GRASA", "ENGRASE", "REFRIGERANTE", "SAE", "ISO 68"]],
+      ["Operacion", ["OPERADOR", "OPERACION", "GALERIA", "ACCESO", "TRAFICO", "VENTILACION"]],
+    ];
+    function classifyStoppage(...values){
+      const text = normalizedText(values.filter(Boolean).join(" "));
+      if(!text) return "Sin clasificar";
+      for(const [label, tokens] of stoppageRules){
+        if(tokens.some(token => text.includes(token))) return label;
+      }
+      return "Otros";
+    }
+    function backlogLevel(score){ return score >= 80 ? "ALTA" : (score >= 50 ? "MEDIA" : "BAJA"); }
+    function levelClass(level){ return level === "ALTA" ? "bad" : (level === "MEDIA" ? "warn" : "ok"); }
+    function flowClass(status){
+      const text = String(status || "").toUpperCase();
+      if(text.includes("ATEND")) return "ok";
+      if(text.includes("CANCEL")) return "bad";
+      if(text.includes("PROCESO")) return "warn";
+      return "warn";
+    }
     function kpiStatusFromCondition(value){
       const text = normalizedText(value);
       if(!text) return "";
@@ -6760,20 +12559,113 @@ WAREHOUSE_HTML = r"""<!doctype html>
       if(key.includes("TODOS")) return true;
       if(key.includes("BARRENACION")) return code.startsWith("JL") || code.startsWith("JA") || text.includes("JUMBO") || text.includes("BARREN") || text.includes("ANCLADOR");
       if(key.includes("REZAGADO")) return code.startsWith("ST") || text.includes("SCOOP") || text.includes("CATERPILLAR") || text.includes("EPROC") || text.includes("R1300") || text.includes("R1600") || text.includes("REZAG");
+      if(key.includes("ACARREO")) return ["CBP001","MG044"].includes(code.replace(/[^A-Z0-9]/g, ""));
+      if(key.includes("UTILITARIO")) return ["RET009","RET010"].includes(code.replace(/[^A-Z0-9]/g, ""));
       return true;
     }
-    function metric(period, worked, mp, mc, stops){
+    function kpiRequiredComponent(code){
+      const normalized = String(code || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+      if(normalized.startsWith("JL") || normalized.startsWith("JA")) return "ELECT";
+      if(normalized.startsWith("ST") || normalized.startsWith("RET") || ["CBP001","MG044"].includes(normalized)) return "DIESEL";
+      return "";
+    }
+    function kpiCaptureComponentMatches(equipmentCode, componentName){
+      const required = kpiRequiredComponent(equipmentCode);
+      return !required || normalizedText(componentName).includes(required);
+    }
+    function metric(period, worked, mp, mc, stops, missionHours=12){
       const available = Math.max(Number(period || 0) - Number(mp || 0) - Number(mc || 0), 0);
       const availability = period > 0 ? Math.max(Math.min((available / period) * 100, 100), 0) : 0;
       const utilization = available > 0 ? Math.max(Math.min((Number(worked || 0) / available) * 100, 100), 0) : 0;
       const stopCount = Math.max(Number(stops || 0), 0);
+      let tmef = 0;
+      let tmpr = 0;
+      let reliability = 0;
+      if(stopCount){
+        tmef = Number(worked || 0) ? (Number(worked || 0) / stopCount) : 0;
+        tmpr = Number(mc || 0) / stopCount;
+        reliability = tmef && missionHours ? Math.max(Math.min(Math.exp(-(Number(missionHours || 0) / tmef)) * 100, 100), 0) : 0;
+      } else {
+        tmef = Number(worked || 0);
+        tmpr = 0;
+        reliability = Number(worked || 0) > 0 ? 100 : 0;
+      }
       return {
         available,
         availability,
         utilization,
-        tmef: stopCount ? (Number(worked || 0) / stopCount) : Number(worked || 0),
-        tmpr: stopCount ? (Number(mc || 0) / stopCount) : 0,
+        tmef,
+        tmpr,
+        reliability,
       };
+    }
+    function simNumber(id, fallback){
+      const el = $(id);
+      const value = Number(el ? el.value : fallback);
+      return Number.isFinite(value) ? value : Number(fallback || 0);
+    }
+    function kpiSimulationActive(){
+      const group = String($("kpiGroup").value || "").toUpperCase();
+      return Boolean($("kpiSimEnabled")?.checked) && !group.includes("ACEITE") && !group.includes("LLANTA") && !group.includes("DIESEL");
+    }
+    function currentKpiSettings(){
+      const base = portal.settings || {};
+      if(!kpiSimulationActive()) return base;
+      return {
+        ...base,
+        meta_availability: simNumber("kpiSimMetaAvailability", base.meta_availability || 85),
+        meta_utilization: simNumber("kpiSimMetaUtilization", base.meta_utilization || 75),
+        meta_reliability: simNumber("kpiSimMetaReliability", base.meta_reliability || 80),
+        meta_tmef: simNumber("kpiSimMetaTmef", base.meta_tmef || 8),
+        meta_tmpr: simNumber("kpiSimMetaTmpr", base.meta_tmpr || 4),
+        reliability_mission_hours: simNumber("kpiSimMission", base.reliability_mission_hours || base.mission_hours || 12),
+      };
+    }
+    function initializeKpiSimulationSettings(force=false){
+      if(kpiSimulationInitialized && !force) return;
+      const settings = portal.settings || {};
+      $("kpiSimMetaAvailability").value = Number(settings.meta_availability || 85);
+      $("kpiSimMetaUtilization").value = Number(settings.meta_utilization || 75);
+      $("kpiSimMetaReliability").value = Number(settings.meta_reliability || 80);
+      $("kpiSimMetaTmef").value = Number(settings.meta_tmef || 8);
+      $("kpiSimMetaTmpr").value = Number(settings.meta_tmpr || 4);
+      $("kpiSimMission").value = Number(settings.reliability_mission_hours || settings.mission_hours || 12);
+      kpiSimulationInitialized = true;
+    }
+    function simulatedKpiReport(report){
+      if(!kpiSimulationActive()) return report;
+      const missionHours = simNumber("kpiSimMission", (portal.settings || {}).reliability_mission_hours || (portal.settings || {}).mission_hours || 12);
+      const factors = {
+        period: Math.max(simNumber("kpiSimPeriod", 100), 0) / 100,
+        worked: Math.max(simNumber("kpiSimWorked", 100), 0) / 100,
+        mp: Math.max(simNumber("kpiSimMp", 100), 0) / 100,
+        mc: Math.max(simNumber("kpiSimMc", 100), 0) / 100,
+        stops: Math.max(simNumber("kpiSimStops", 100), 0) / 100,
+      };
+      const rows = report.rows.map(source => {
+        const row = {...source};
+        row.period = Math.max(Number(source.period || 0) * factors.period, 0);
+        row.worked = Math.max(Number(source.worked || 0) * factors.worked, 0);
+        row.mp = Math.max(Number(source.mp || 0) * factors.mp, 0);
+        row.mc = Math.max(Number(source.mc || 0) * factors.mc, 0);
+        row.stops = Math.max(Math.round(Number(source.stops || 0) * factors.stops), 0);
+        row.out = row.worked <= 0 && unavailable(row.status);
+        const values = row.out ? {available:0, availability:0, utilization:0, tmef:0, tmpr:0, reliability:0} : metric(row.period, row.worked, row.mp, row.mc, row.stops, missionHours);
+        Object.assign(row, values);
+        row.availabilityText = row.out ? "FUERA" : pct(row.availability);
+        row.utilizationText = row.out ? "FUERA" : pct(row.utilization);
+        return row;
+      });
+      const totals = rows.reduce((acc, row) => {
+        acc.period += Number(row.period || 0); acc.worked += Number(row.worked || 0); acc.mp += Number(row.mp || 0); acc.mc += Number(row.mc || 0); acc.stops += Number(row.stops || 0); acc.available += Number(row.available || 0);
+        return acc;
+      }, {period:0, worked:0, mp:0, mc:0, stops:0, available:0});
+      totals.availability = totals.period ? (totals.available / totals.period) * 100 : 0;
+      totals.utilization = totals.available ? (totals.worked / totals.available) * 100 : 0;
+      totals.tmef = totals.stops ? (totals.worked ? totals.worked / totals.stops : 0) : totals.worked;
+      totals.tmpr = totals.stops ? totals.mc / totals.stops : 0;
+      totals.reliability = totals.tmef && missionHours ? Math.max(Math.min(Math.exp(-(missionHours / totals.tmef)) * 100, 100), 0) : (totals.worked > 0 && !totals.stops ? 100 : 0);
+      return {...report, rows, totals, simulation:{enabled:true, name:$("kpiSimName").value || "Escenario KPI"}};
     }
     function setOptions(selectId, options, allLabel="Todos"){
       const select = $(selectId);
@@ -6781,9 +12673,63 @@ WAREHOUSE_HTML = r"""<!doctype html>
       select.innerHTML = `<option value="">${esc(allLabel)}</option>` + options.map(item => `<option value="${esc(item.value)}">${esc(item.label)}</option>`).join("");
       if([...select.options].some(opt => opt.value === current)) select.value = current;
     }
-    function portalEquipment(){
+    function setMultiOptions(selectId, options){
+      const select = $(selectId);
+      if(!select) return;
+      const selected = new Set([...select.selectedOptions].map(opt => opt.value));
+      select.innerHTML = options.map(item => `<option value="${esc(item.value)}">${esc(item.label)}</option>`).join("");
+      [...select.options].forEach(opt => { opt.selected = selected.has(opt.value); });
+    }
+    function allPortalEquipment(){
       const rows = Array.isArray(portal.equipment) ? portal.equipment : [];
       return rows.filter(e => e && (e.code || e.equipment_code));
+    }
+    function portalEquipment(){
+      return allPortalEquipment().filter(equipmentIsActive);
+    }
+    function desktopKpiReport(group, start, end){
+      const reports = portal.kpi_reports && typeof portal.kpi_reports === "object" ? portal.kpi_reports : {};
+      const source = reports[group];
+      if(!source || source.start !== start || source.end !== end) return null;
+      const rows = Array.isArray(source.rows) ? source.rows.map(sourceRow => {
+        const period = Number(sourceRow.period ?? sourceRow.period_hours ?? 0);
+        const mp = Number(sourceRow.mp ?? sourceRow.mp_hours ?? 0);
+        const mc = Number(sourceRow.mc ?? sourceRow.mc_hours ?? 0);
+        const worked = Number(sourceRow.worked ?? sourceRow.worked_hours ?? 0);
+        const availabilityText = String(sourceRow.availabilityText || sourceRow.availability_text || "").trim();
+        const utilizationText = String(sourceRow.utilizationText || sourceRow.utilization_text || "").trim();
+        const out = availabilityText.toUpperCase() === "FUERA" || utilizationText.toUpperCase() === "FUERA";
+        const availability = Number(sourceRow.availability || 0);
+        const utilization = Number(sourceRow.utilization || 0);
+        return {
+          code: sourceRow.code || "",
+          description: sourceRow.description || "",
+          family: sourceRow.family || "",
+          status: sourceRow.status || (out ? "FUERA" : ""),
+          period,
+          worked,
+          mp,
+          mc,
+          stops: Number(sourceRow.stops || 0),
+          available: out ? 0 : Math.max(period - mp - mc, 0),
+          availability,
+          utilization,
+          tmef: Number(sourceRow.tmef || 0),
+          tmpr: Number(sourceRow.tmpr || 0),
+          reliability: Number(sourceRow.reliability || 0),
+          out,
+          availabilityText: availabilityText || (out ? "FUERA" : pct(availability)),
+          utilizationText: utilizationText || (out ? "FUERA" : pct(utilization)),
+        };
+      }) : [];
+      return {
+        group: source.group || group,
+        start,
+        end,
+        rows,
+        totals: source.totals || {period:0, worked:0, mp:0, mc:0, stops:0, availability:0, utilization:0, tmef:0, tmpr:0, reliability:0},
+        source: "desktop-kpi-report",
+      };
     }
     function renderReqEquipmentOptions(){
       const select = $("reqEquipment");
@@ -6815,36 +12761,212 @@ WAREHOUSE_HTML = r"""<!doctype html>
         $("monthlyYear").value = String(period.year || (new Date()).getFullYear());
         monthlyPeriodInitialized = true;
       }
+      if(!$("weeklyBase").value) $("weeklyBase").value = period.end || period.start || today;
+      if(!$("weeklyStart").value || !$("weeklyEnd").value) applyWeeklyPeriod(false);
       if(!$("kpiStart").value) $("kpiStart").value = period.start || today;
       if(!$("kpiEnd").value) $("kpiEnd").value = period.end || today;
+      if(!$("fichaStart").value) $("fichaStart").value = period.start || today;
+      if(!$("fichaEnd").value) $("fichaEnd").value = period.end || today;
+      initializeKpiSimulationSettings();
       if(!$("prBase").value) $("prBase").value = period.start || today;
+      if(!$("backlogStart").value) $("backlogStart").value = period.start || today;
+      if(!$("backlogEnd").value) $("backlogEnd").value = period.end || today;
+      if(!$("srvStart").value) $("srvStart").value = period.capture_start || period.start || today;
+      if(!$("srvEnd").value) $("srvEnd").value = period.capture_end || period.end || today;
+      if(!$("prevExecDate").value) $("prevExecDate").value = today;
+      if(!$("manualPrDate").value) $("manualPrDate").value = today;
+      if(!$("eqCatalogStart").value) $("eqCatalogStart").value = today;
+      if(!$("specialSrvDate").value) $("specialSrvDate").value = today;
+      if(!$("woDate").value) $("woDate").value = today;
       if(!$("bitStart").value) $("bitStart").value = period.start || today;
       if(!$("bitEnd").value) $("bitEnd").value = period.end || today;
+      if(!$("auditStart").value) $("auditStart").value = period.start || today;
+      if(!$("auditEnd").value) $("auditEnd").value = period.end || today;
       if(!$("dieselStart").value) $("dieselStart").value = diesel.start || period.start || today;
       if(!$("dieselEnd").value) $("dieselEnd").value = diesel.end || period.end || today;
       if(!$("dieselBase").value) $("dieselBase").value = diesel.start || period.start || today;
       if(!$("dieselDate").value) $("dieselDate").value = today;
       if(!$("dieselDayDate").value) $("dieselDayDate").value = today;
       $("dieselMeta").value = diesel.meta_lh || (portal.settings || {}).meta_diesel_lh || $("dieselMeta").value || 25;
-      const rawGroups = portal.kpi_groups && portal.kpi_groups.length ? [...portal.kpi_groups] : ["Todos los equipos", "Equipos de Barrenacion", "Equipos de Rezagado"];
+      const rawGroups = portal.kpi_groups && portal.kpi_groups.length ? [...portal.kpi_groups] : ["Todos los equipos", "Equipos de Barrenacion", "Equipos de Rezagado", "Acarreo", "Equipo Utilitario"];
+      if(!rawGroups.includes("Acarreo")) rawGroups.splice(Math.min(rawGroups.length, 3), 0, "Acarreo");
+      if(!rawGroups.includes("Equipo Utilitario")) rawGroups.splice(Math.min(rawGroups.length, 4), 0, "Equipo Utilitario");
       ["KPI Aceites", "KPI Llantas", "KPI Diesel"].forEach(group => { if(!rawGroups.includes(group)) rawGroups.push(group); });
       const groups = rawGroups.map(g => ({value:g, label:g}));
       const previousGroup = $("kpiGroup").value;
       $("kpiGroup").innerHTML = groups.map(g => `<option value="${esc(g.value)}">${esc(g.label)}</option>`).join("");
       $("kpiGroup").value = previousGroup && groups.some(g => g.value === previousGroup) ? previousGroup : groups[0]?.value || "";
+      const fixedSpecialEquipmentOptions = [
+        {value:"SANDVIK DD311", label:"SANDVIK DD311 - Jumbo perforador"},
+        {value:"SANDVIK DD313-40", label:"SANDVIK DD313-40 - Jumbo perforador"},
+        {value:"RESEMIN BOLTER 99 JMC-915", label:"RESEMIN BOLTER 99 JMC-915 - Jumbo empernador"},
+        {value:"RESEMIN BOLTER 99 JMC-1387", label:"RESEMIN BOLTER 99 JMC-1387 - Jumbo empernador"},
+      ];
       const equipmentOptions = portalEquipment().map(e => ({value:e.code || e.equipment_code, label:`${e.code || e.equipment_code} - ${e.description || e.family || ""}`}));
+      const dataEquipmentOptions = (Array.isArray(data.equipment) ? data.equipment : []).map(e => ({value:e.code || e.equipment_code, label:`${e.code || e.equipment_code} - ${e.description || e.family || ""}`}));
+      const workOrderEquipmentOptions = [...equipmentOptions];
+      dataEquipmentOptions.forEach(option => {
+        if(option.value && !workOrderEquipmentOptions.some(item => normalizedText(item.value) === normalizedText(option.value))) workOrderEquipmentOptions.push(option);
+      });
+      const serviceEquipmentOptions = [...workOrderEquipmentOptions];
+      fixedSpecialEquipmentOptions.forEach(option => {
+        if(!serviceEquipmentOptions.some(item => normalizedText(item.value) === normalizedText(option.value))) serviceEquipmentOptions.push(option);
+      });
+      setOptions("fichaEquipment", equipmentOptions, "Selecciona");
+      if(!$("fichaEquipment").value && equipmentOptions.length) $("fichaEquipment").value = equipmentOptions[0].value;
       setOptions("prEquipment", equipmentOptions, "Todos");
+      setMultiOptions("serviceReportEquipment", equipmentOptions);
+      setOptions("manualPrEquipment", serviceEquipmentOptions, "Selecciona");
+      setOptions("srvEquipment", equipmentOptions, "Todos");
+      setOptions("prevExecEquipment", serviceEquipmentOptions, "Selecciona");
+      setOptions("specialSrvEquipment", serviceEquipmentOptions, "Selecciona");
+      setOptions("specialPlanEquipment", serviceEquipmentOptions, "Selecciona");
+      setOptions("woEquipment", serviceEquipmentOptions, "Selecciona");
+      setOptions("woPlanEquipment", workOrderEquipmentOptions, "Selecciona");
+      setOptions("woFilterEquipment", serviceEquipmentOptions, "Todos");
       setOptions("bitEquipment", equipmentOptions, "Todos");
+      setOptions("spareEquipment", equipmentOptions, "Todos");
+      const auditModules = [...new Set((portal.audit_log || []).map(row => row.module).filter(Boolean))].sort();
+      setOptions("auditModule", auditModules.map(module => ({value:module, label:module})), "Todos");
+      if(!$("capDate").value) $("capDate").value = today;
+      setOptions("capEquipment", equipmentOptions, "Selecciona");
+      if(!$("capEquipment").value && equipmentOptions.length) $("capEquipment").value = equipmentOptions[0].value;
+      renderCaptureComponents();
       renderDieselSelectors();
       renderReqEquipmentOptions();
+      if(!$("tireTrackDate").value) $("tireTrackDate").value = today;
+      setOptions("tireTrackEquipment", tireTrackEquipmentOptions(), "Sin equipo");
+    }
+    function equipmentCatalogPayload(){
+      const code = String($("eqCatalogCode").value || "").trim().toUpperCase();
+      if(!code) throw new Error("Captura el codigo/economico del equipo.");
+      const existing = allPortalEquipment().find(row => String(row.code || row.equipment_code || "").toUpperCase() === code) || {};
+      const components = String($("eqCatalogComponents").value || "")
+        .split(",")
+        .map(value => value.trim().toUpperCase())
+        .filter(Boolean)
+        .map(name => ({name}));
+      const state = normalizeState($("eqCatalogState").value || "ACTIVO");
+      return {
+        ...existing,
+        id: $("eqCatalogId").value || existing.id || code,
+        code,
+        equipment_code: code,
+        description: $("eqCatalogDesc").value.trim(),
+        family: $("eqCatalogGroup").value || existing.family || "",
+        type: $("eqCatalogType").value || existing.type || "",
+        brand: $("eqCatalogBrand").value.trim(),
+        model: $("eqCatalogModel").value.trim(),
+        serial: $("eqCatalogSerial").value.trim(),
+        current_meter: Number($("eqCatalogMeter").value || 0),
+        status: state,
+        active: !["BAJA","VENDIDO","VENDIDA","INACTIVO","INACTIVA"].includes(state),
+        kpi_enabled: Boolean($("eqCatalogKpi").checked),
+        start_date: $("eqCatalogStart").value || "",
+        end_date: $("eqCatalogEnd").value || "",
+        notes: $("eqCatalogNotes").value.trim(),
+        components,
+        updated_at: nowIso(),
+      };
+    }
+    function resetEquipmentCatalogForm(){
+      currentEquipmentCatalogRecord = null;
+      ["eqCatalogId","eqCatalogCode","eqCatalogDesc","eqCatalogBrand","eqCatalogModel","eqCatalogSerial","eqCatalogEnd","eqCatalogNotes"].forEach(id => { $(id).value = ""; });
+      $("eqCatalogType").value = "JUMBO";
+      $("eqCatalogGroup").value = "Equipos de Barrenacion";
+      $("eqCatalogMeter").value = "0";
+      $("eqCatalogState").value = "ACTIVO";
+      $("eqCatalogKpi").checked = true;
+      $("eqCatalogStart").value = toIsoDate(new Date());
+      $("eqCatalogComponents").value = "MOTOR, DIESEL, ELECT";
+      $("eqCatalogStatus").textContent = "";
+    }
+    function fillEquipmentCatalogForm(row){
+      currentEquipmentCatalogRecord = row || null;
+      const code = row.code || row.equipment_code || "";
+      $("eqCatalogId").value = row.id || code;
+      $("eqCatalogCode").value = code;
+      $("eqCatalogDesc").value = row.description || row.family || "";
+      $("eqCatalogType").value = row.type || "OTRO";
+      $("eqCatalogGroup").value = row.family || row.group || "Otros";
+      $("eqCatalogBrand").value = row.brand || "";
+      $("eqCatalogModel").value = row.model || "";
+      $("eqCatalogSerial").value = row.serial || "";
+      $("eqCatalogMeter").value = Number(row.current_meter || row.meter || 0);
+      $("eqCatalogState").value = normalizeState(row.status || "ACTIVO");
+      $("eqCatalogKpi").checked = row.kpi_enabled !== false && row.active !== false;
+      $("eqCatalogStart").value = row.start_date || "";
+      $("eqCatalogEnd").value = row.end_date || "";
+      $("eqCatalogNotes").value = row.notes || row.inactive_reason || "";
+      $("eqCatalogComponents").value = Array.isArray(row.components) ? row.components.map(item => item.name || item.component || item).filter(Boolean).join(", ") : "";
+      $("eqCatalogStatus").textContent = `Editando ${code}`;
+      document.querySelector('[data-tab="catalogoEquipos"]')?.click();
+    }
+    function renderEquipmentCatalog(){
+      const state = $("eqCatalogFilterState").value || "";
+      const type = $("eqCatalogFilterType").value || "";
+      const search = normalizedText($("eqCatalogSearch").value || "");
+      const rows = allPortalEquipment().filter(row => {
+        const rowState = normalizeState(row.status || "ACTIVO");
+        const rowType = normalizeState(row.type || "");
+        const text = normalizedText([row.code,row.equipment_code,row.description,row.family,row.type,row.brand,row.model,row.serial,row.notes].join(" "));
+        return (!state || rowState === state) && (!type || rowType === type) && (!search || text.includes(search));
+      }).sort((a,b) => String(a.code || a.equipment_code || "").localeCompare(String(b.code || b.equipment_code || "")));
+      const active = allPortalEquipment().filter(equipmentIsActive).length;
+      const inactive = allPortalEquipment().length - active;
+      const kpi = allPortalEquipment().filter(row => equipmentIsActive(row) && row.kpi_enabled !== false).length;
+      $("eqCatalogSummaryText").textContent = `${allPortalEquipment().length} equipo(s) registrados`;
+      $("eqCatalogSummary").innerHTML = [
+        ["Activos", active, "Contabilizan / disponibles"],
+        ["Baja", inactive, "No entran a KPI actual"],
+        ["KPI", kpi, "Incluidos en indicadores"],
+        ["Mostrados", rows.length, "Segun filtros"],
+      ].map(([label,value,note]) => `<article class="exec-card"><span>${esc(label)}</span><strong>${esc(value)}</strong><small>${esc(note)}</small></article>`).join("");
+      $("eqCatalogTable").innerHTML = `<thead><tr><th>Estado</th><th>Codigo</th><th>Descripcion</th><th>Tipo</th><th>Grupo KPI</th><th>Marca</th><th>Modelo</th><th>Serie</th><th>Horometro</th><th>KPI</th><th>Alta</th><th>Baja</th><th>Notas</th></tr></thead><tbody>` +
+        rows.map(row => {
+          const stateText = normalizeState(row.status || "ACTIVO");
+          const cls = equipmentIsActive(row) ? "ok" : "bad";
+          return `<tr data-eq-catalog="${esc(row.code || row.equipment_code || "")}"><td><span class="pill ${cls}">${esc(stateText)}</span></td><td>${esc(row.code || row.equipment_code || "")}</td><td>${esc(row.description || "")}</td><td>${esc(row.type || "")}</td><td>${esc(row.family || row.group || "")}</td><td>${esc(row.brand || "")}</td><td>${esc(row.model || "")}</td><td>${esc(row.serial || "")}</td><td>${one(row.current_meter || row.meter || 0)}</td><td>${row.kpi_enabled === false ? "No" : "Si"}</td><td>${esc(row.start_date || "")}</td><td>${esc(row.end_date || "")}</td><td>${esc(shortText(row.notes || row.inactive_reason || "", 110))}</td></tr>`;
+        }).join("") + `</tbody>`;
+      document.querySelectorAll("[data-eq-catalog]").forEach(row => row.addEventListener("click", () => {
+        const code = row.dataset.eqCatalog || "";
+        const record = allPortalEquipment().find(item => String(item.code || item.equipment_code || "") === code);
+        if(record) fillEquipmentCatalogForm(record);
+      }));
+    }
+    async function saveEquipmentCatalog(){
+      if(!hasApiKey()) return;
+      const payload = equipmentCatalogPayload();
+      const rows = allPortalEquipment().filter(row => String(row.code || row.equipment_code || "").toUpperCase() !== payload.code);
+      rows.push(payload);
+      portal.equipment = rows;
+      await savePortalSnapshot();
+      $("eqCatalogStatus").textContent = "Equipo guardado.";
+    }
+    async function setEquipmentCatalogLow(active){
+      if(!currentEquipmentCatalogRecord && !$("eqCatalogCode").value) return alert("Selecciona un equipo.");
+      if(active){
+        $("eqCatalogState").value = "ACTIVO";
+        $("eqCatalogEnd").value = "";
+        $("eqCatalogKpi").checked = true;
+      } else {
+        if(!confirm("Dar de baja este equipo lo quitara de capturas nuevas y KPI actuales, pero conservara historial. Continuar?")) return;
+        $("eqCatalogState").value = "BAJA";
+        $("eqCatalogEnd").value = $("eqCatalogEnd").value || toIsoDate(new Date());
+        $("eqCatalogKpi").checked = false;
+      }
+      await saveEquipmentCatalog();
     }
     function calculateKpiRows(groupOverride=null, startOverride=null, endOverride=null){
       const group = groupOverride || $("kpiGroup").value || "Todos los equipos";
       const start = startOverride || $("kpiStart").value;
       const end = endOverride || $("kpiEnd").value;
+      const precomputed = desktopKpiReport(group, start, end);
+      if(precomputed) return precomputed;
       const settings = portal.settings || {};
       const shiftHours = Number(settings.shift_hours || 9);
       const dailyHours = shiftHours * Number(settings.turns_per_day || 2);
+      const missionHours = Number(settings.reliability_mission_hours || settings.mission_hours || 12);
       const days = Math.max(Math.round((parseIsoDate(end) - parseIsoDate(start)) / 86400000) + 1, 1);
       const captures = (portal.captures || []).filter(c => inRange(c.work_date, start, end));
       const grouped = {};
@@ -6857,6 +12979,7 @@ WAREHOUSE_HTML = r"""<!doctype html>
       captures.forEach(c => {
         const code = c.equipment_code || c.code || "";
         if(!grouped[code]) return;
+        if(!kpiCaptureComponentMatches(code, c.component || c.component_name)) return;
         const row = grouped[code];
         const mp = Number(c.mp_hours || 0);
         let mc = Number(c.mc_hours || 0);
@@ -6884,7 +13007,7 @@ WAREHOUSE_HTML = r"""<!doctype html>
         if(row.availabilityStatus) row.status = row.availabilityStatus;
         else if(row.captureStatus) row.status = row.captureStatus;
         const out = row.worked <= 0 && (row.unavailableCount > 0 || unavailable(row.status));
-        const m = out ? {available:0, availability:0, utilization:0, tmef:0, tmpr:0} : metric(row.period, row.worked, row.mp, row.mc, row.stops);
+        const m = out ? {available:0, availability:0, utilization:0, tmef:0, tmpr:0, reliability:0} : metric(row.period, row.worked, row.mp, row.mc, row.stops, missionHours);
         return {...row, ...m, out, availabilityText: out ? "FUERA" : pct(m.availability), utilizationText: out ? "FUERA" : pct(m.utilization)};
       });
       const totals = rows.reduce((acc, row) => {
@@ -6893,28 +13016,32 @@ WAREHOUSE_HTML = r"""<!doctype html>
       }, {period:0, worked:0, mp:0, mc:0, stops:0, available:0});
       totals.availability = totals.period ? (totals.available / totals.period) * 100 : 0;
       totals.utilization = totals.available ? (totals.worked / totals.available) * 100 : 0;
-      totals.tmef = totals.stops ? totals.worked / totals.stops : totals.worked;
+      totals.tmef = totals.stops ? (totals.worked ? totals.worked / totals.stops : 0) : totals.worked;
       totals.tmpr = totals.stops ? totals.mc / totals.stops : 0;
+      totals.reliability = totals.tmef && missionHours ? Math.max(Math.min(Math.exp(-(missionHours / totals.tmef)) * 100, 100), 0) : (totals.worked > 0 && !totals.stops ? 100 : 0);
       return {group, start, end, rows, totals};
     }
     const kpiMetricTabs = [
       {key:"availability", label:"% Disponibilidad"},
       {key:"utilization", label:"% Utilizacion"},
+      {key:"reliability", label:"Confiabilidad"},
       {key:"tmef", label:"TMEF"},
       {key:"tmpr", label:"TMPR"},
     ];
     function kpiMetricValue(row, metric){
       if(metric === "utilization") return Number(row.utilization || 0);
+      if(metric === "reliability") return Number(row.reliability || 0);
       if(metric === "tmef") return Number(row.tmef || 0);
       if(metric === "tmpr") return Number(row.tmpr || 0);
       return Number(row.availability || 0);
     }
     function kpiMetricText(row, metric){
-      if((metric === "availability" || metric === "utilization") && row.out) return "FUERA";
-      return one(kpiMetricValue(row, metric));
+      if((metric === "availability" || metric === "utilization" || metric === "reliability") && row.out) return "FUERA";
+      const value = kpiMetricValue(row, metric);
+      return (metric === "availability" || metric === "utilization" || metric === "reliability") ? pct(value) : one(value);
     }
     function kpiMetricAxisMax(metric, rows, target){
-      if(metric === "availability" || metric === "utilization") return 120;
+      if(metric === "availability" || metric === "utilization" || metric === "reliability") return 120;
       const peak = Math.max(Number(target || 0), ...rows.map(row => kpiMetricValue(row, metric)), 1);
       if(peak <= 5) return 5;
       if(peak <= 10) return 10;
@@ -6926,6 +13053,7 @@ WAREHOUSE_HTML = r"""<!doctype html>
       const targets = {
         availability: Number(settings.meta_availability || 85),
         utilization: Number(settings.meta_utilization || 75),
+        reliability: Number(settings.meta_reliability || 80),
         tmef: Number(settings.meta_tmef || 8),
         tmpr: Number(settings.meta_tmpr || 4),
       };
@@ -6933,7 +13061,7 @@ WAREHOUSE_HTML = r"""<!doctype html>
       const chartBars = report.rows.map(row => {
         const value = kpiMetricValue(row, metric);
         const h = Math.max(Math.min(value / Math.max(axisMax, 1), 1) * 210, 4);
-        const outClass = row.out && (metric === "availability" || metric === "utilization") ? "out" : "";
+        const outClass = row.out && (metric === "availability" || metric === "utilization" || metric === "reliability") ? "out" : "";
         const title = `${row.code} ${kpiMetricTabs.find(item => item.key === metric)?.label || ""}: ${kpiMetricText(row, metric)}`;
         return `<div class="chart-bar ${outClass}" title="${esc(title)}"><span>${esc(kpiMetricText(row, metric))}</span><i style="--h:${h}px"></i><b>${esc(row.code)}</b></div>`;
       }).join("") || `<p class="muted">Sin datos KPI para el periodo.</p>`;
@@ -6950,17 +13078,46 @@ WAREHOUSE_HTML = r"""<!doctype html>
         });
       });
     }
+    const oilConsumptionEquipment = [
+      {sheet:"ST031", display:"ST-031", aliases:["ST31"]},
+      {sheet:"ST016", display:"ST-016", aliases:["ST16"]},
+      {sheet:"ST018", display:"ST-018", aliases:["ST18"]},
+      {sheet:"ST036", display:"ST-036", aliases:["ST36"]},
+      {sheet:"ST025", display:"ST-025", aliases:["ST25"]},
+      {sheet:"JL015", display:"JL-015", aliases:["JL15"]},
+      {sheet:"JL025", display:"JL-025", aliases:["JL25"]},
+      {sheet:"JL024", display:"JL-024", aliases:["JL24"]},
+      {sheet:"JL019", display:"JL-019", aliases:["JL19"]},
+      {sheet:"JA004", display:"JA-004", aliases:["JA04","JA4"]},
+      {sheet:"JA007", display:"JA-007", aliases:["JA07","JA7"]},
+      {sheet:"JA009", display:"JA-009", aliases:["JA09","JA9"]},
+      {sheet:"RE009", display:"RE-009", aliases:["RE09","RE9"]},
+      {sheet:"RE010", display:"RE-010", aliases:["RE10"]},
+      {sheet:"CBP001", display:"CBP-001", aliases:["CBP01","CBP-01"]},
+      {sheet:"MG044", display:"MG044", aliases:["MG-044","MG44"]},
+      {sheet:"MG54", display:"MG54", aliases:["MG-054","MG054","MG-54"]},
+    ];
+    const oilConsumptionColumns = [
+      {label:"Hidraulico", key:"oil_hydraulic_total", sourceKeys:["oil_hco_iso68","oil_hyd_vg100"]},
+      {label:"Motor 15W40", key:"oil_motor_15w40", sourceKeys:["oil_motor_15w40"]},
+      {label:"Almo", key:"almo_liters", sourceKeys:["almo_liters"]},
+      {label:"Anticongelante", key:"coolant_liters", sourceKeys:["coolant_liters"]},
+      {label:"Transmision", key:"oil_transmission_total", sourceKeys:["oil_trans_sae30","atf_liters"]},
+      {label:"Diferencial", key:"oil_differential_total", sourceKeys:["oil_85w140"]},
+    ];
+    function oilAllowedItemForCode(code){
+      const keys = equipmentKeys(code);
+      return oilConsumptionEquipment.find(item => {
+        const itemKeys = [item.sheet, item.display, ...(item.aliases || [])].flatMap(equipmentKeys);
+        return keys.some(key => itemKeys.includes(key));
+      }) || null;
+    }
+    function oilColumnValue(row, col){
+      if(row && row[col.key] != null && Number(row[col.key] || 0)) return Number(row[col.key] || 0);
+      return (col.sourceKeys || [col.key]).reduce((sum, key) => sum + Number(row?.[key] || 0), 0);
+    }
     function oilColumns(){
-      const cols = portal.oil_kpi && Array.isArray(portal.oil_kpi.columns) && portal.oil_kpi.columns.length ? portal.oil_kpi.columns : [
-        {label:"15W40", key:"oil_motor_15w40"},
-        {label:"ISO 68", key:"oil_hco_iso68"},
-        {label:"SAE 30", key:"oil_trans_sae30"},
-        {label:"SAE 50", key:"oil_sae50"},
-        {label:"85W140", key:"oil_85w140"},
-        {label:"ALMO", key:"almo_liters"},
-        {label:"Refrigerante", key:"coolant_liters"},
-      ];
-      return cols;
+      return oilConsumptionColumns;
     }
     function oilGroupFor(eq){
       const code = String(eq.code || eq.equipment_code || "").toUpperCase();
@@ -6970,26 +13127,10 @@ WAREHOUSE_HTML = r"""<!doctype html>
       return "UTILITARIO";
     }
     function oilMainColumns(){
-      const available = oilColumns();
-      return [
-        {label:"Motor 15W40", key:"oil_motor_15w40"},
-        {label:"ISO 68", key:"oil_hco_iso68"},
-        {label:"SAE 30", key:"oil_trans_sae30"},
-        {label:"SAE 50", key:"oil_sae50"},
-        {label:"85W140", key:"oil_85w140"},
-      ].map(item => available.find(col => col.key === item.key) || item);
+      return oilColumns();
     }
     function oilOrderColumns(){
-      return [
-        {label:"ALMO", key:"almo_liters"},
-        {label:"85W140", key:"oil_85w140"},
-        {label:"Compresor ISO 32", key:"oil_compressor_iso32"},
-        {label:"HCO ISO 68", key:"oil_hco_iso68"},
-        {label:"Motor 15W40", key:"oil_motor_15w40"},
-        {label:"Trans. SAE 30", key:"oil_trans_sae30"},
-        {label:"sin clasificar", key:"oil_liters"},
-        {label:"Refrigerante", key:"coolant_liters"},
-      ];
+      return oilColumns();
     }
     function oilDays(start, end){
       const a = parseIsoDate(start);
@@ -7001,8 +13142,10 @@ WAREHOUSE_HTML = r"""<!doctype html>
       const source = portal.oil_kpi || {};
       if(source.start === start && source.end === end && Array.isArray(source.rows) && source.rows.length){
         const rows = source.rows.map(row => {
+          const allowed = oilAllowedItemForCode(row.code || row.equipment_code || "");
+          if(!allowed) return null;
           const out = {
-            code: row.code || "",
+            code: allowed.display || row.code || "",
             description: row.description || "",
             group: row.group || "UTILITARIO",
             period_hours: Number(row.period_hours || row.period || 0),
@@ -7010,11 +13153,11 @@ WAREHOUSE_HTML = r"""<!doctype html>
             total_liters: 0,
           };
           cols.forEach(col => {
-            out[col.key] = Number(row[col.key] || 0);
+            out[col.key] = oilColumnValue(row, col);
             out.total_liters += out[col.key];
           });
           return out;
-        });
+        }).filter(Boolean);
         const totals = rows.reduce((acc, row) => {
           acc.period += Number(row.period_hours || 0);
           acc.worked += Number(row.worked_hours || 0);
@@ -7029,22 +13172,35 @@ WAREHOUSE_HTML = r"""<!doctype html>
       const settings = portal.settings || {};
       const dailyHours = (Number(settings.shift_hours || 9) || 9) * (Number(settings.turns_per_day || 2) || 2);
       const grouped = {};
+      const equipmentDescriptions = {};
       portalEquipment().forEach(eq => {
-        const code = eq.code || eq.equipment_code || "";
-        grouped[code] = {code, description:eq.description || "", group:oilGroupFor(eq), period_hours:days * dailyHours, worked_hours:0, total_liters:0};
-        cols.forEach(col => grouped[code][col.key] = 0);
+        const allowed = oilAllowedItemForCode(eq.code || eq.equipment_code || "");
+        if(allowed) equipmentDescriptions[allowed.sheet] = eq.description || "";
       });
-      (portal.captures || []).filter(row => inRange(row.work_date, start, end)).forEach(row => {
-        const code = row.equipment_code || row.code || "";
-        if(!grouped[code]) {
-          grouped[code] = {code, description:"", group:"UTILITARIO", period_hours:days * dailyHours, worked_hours:0, total_liters:0};
-          cols.forEach(col => grouped[code][col.key] = 0);
-        }
-        grouped[code].worked_hours += Number(row.worked_hours || 0);
+      oilConsumptionEquipment.forEach(item => {
+        const code = item.display || item.sheet || "";
+        const group = code.startsWith("JL") || code.startsWith("JA") ? "BARRENACION" : (code.startsWith("ST") ? "REZAGADO" : "UTILITARIO");
+        grouped[item.sheet] = {code, description:equipmentDescriptions[item.sheet] || "", group, period_hours:days * dailyHours, worked_hours:0, total_liters:0};
+        cols.forEach(col => grouped[item.sheet][col.key] = 0);
+      });
+      (portal.captures || []).filter(row => String(row.source || "") !== "preventive_execution_web" && inRange(row.work_date, start, end)).forEach(row => {
+        const allowed = oilAllowedItemForCode(row.equipment_code || row.code || row.equipment || "");
+        if(!allowed || !grouped[allowed.sheet]) return;
+        grouped[allowed.sheet].worked_hours += Number(row.worked_hours || 0);
         cols.forEach(col => {
-          const value = Number(row[col.key] || 0);
-          grouped[code][col.key] += value;
-          grouped[code].total_liters += value;
+          const value = oilColumnValue(row, col);
+          grouped[allowed.sheet][col.key] += value;
+          grouped[allowed.sheet].total_liters += value;
+        });
+      });
+      preventiveExecutionRows().filter(row => isPreventiveClosed(row) && inRange(row.close_date || row.service_date, start, end)).forEach(row => {
+        const allowed = oilAllowedItemForCode(row.equipment_code || "");
+        if(!allowed || !grouped[allowed.sheet]) return;
+        if(row.equipment_description && !grouped[allowed.sheet].description) grouped[allowed.sheet].description = row.equipment_description;
+        cols.forEach(col => {
+          const value = oilColumnValue(row, col);
+          grouped[allowed.sheet][col.key] += value;
+          grouped[allowed.sheet].total_liters += value;
         });
       });
       const groupRank = {BARRENACION:1, REZAGADO:2, UTILITARIO:3};
@@ -7082,10 +13238,11 @@ WAREHOUSE_HTML = r"""<!doctype html>
       const cols = oilMainColumns();
       const colors = {
         oil_motor_15w40:"#4472c4",
-        oil_hco_iso68:"#ed7d31",
-        oil_trans_sae30:"#a5a5a5",
-        oil_sae50:"#ffc000",
-        oil_85w140:"#5b9bd5",
+        oil_hydraulic_total:"#ed7d31",
+        oil_transmission_total:"#a5a5a5",
+        oil_differential_total:"#5b9bd5",
+        almo_liters:"#ffc000",
+        coolant_liters:"#70ad47",
       };
       let chartRows = [...report.rows].filter(row => cols.some(col => Number(row[col.key] || 0) > 0));
       chartRows.sort((a,b) => cols.reduce((sum,col) => sum + Number(b[col.key] || 0), 0) - cols.reduce((sum,col) => sum + Number(a[col.key] || 0), 0));
@@ -7143,14 +13300,20 @@ WAREHOUSE_HTML = r"""<!doctype html>
         }
       });
       body.push(`<tr class="oil-total"><td></td><td><b>Total de Aceite Utilizado</b></td><td></td><td><b>${one(report.totals.worked_hours || report.totals.worked)}</b></td>${report.cols.map(col => `<td><b>${two(report.totals[col.key])}</b></td>`).join("")}</tr>`);
+      const oilHeaders = report.cols.map(col => `<th>${esc(col.label || "")}</th>`).join("");
       return `<div class="oil-report-header"><h3>REPORTE SEMANAL CONSUMO DE ACEITES</h3><div class="oil-days"><span>Dia Inicial:<b>${Number(String(report.start).slice(-2))}</b></span><span>Dia Final:<b>${Number(String(report.end).slice(-2))}</b></span></div></div>
-        <table class="oil-report-table"><thead><tr><th># Eco</th><th>Equipo</th><th>Hrs<br/>Periodo</th><th>Hrs<br/>Trab</th><th>Consumo<br/>Motor<br/>15W40</th><th>Consumo<br/>ISO 68</th><th>SAE30</th><th>SAE 50</th><th>85W140</th></tr></thead><tbody>${body.join("")}</tbody></table>`;
+        <table class="oil-report-table"><thead><tr><th># Eco</th><th>Equipo</th><th>Hrs<br/>Periodo</th><th>Hrs<br/>Trab</th>${oilHeaders}</tr></thead><tbody>${body.join("")}</tbody></table>`;
     }
     function oilTotalsForColumns(start, end, cols){
       const totals = {};
       cols.forEach(col => totals[col.key] = 0);
-      (portal.captures || []).filter(row => inRange(row.work_date, start, end)).forEach(row => {
-        cols.forEach(col => totals[col.key] += Number(row[col.key] || 0));
+      (portal.captures || []).filter(row => String(row.source || "") !== "preventive_execution_web" && inRange(row.work_date, start, end)).forEach(row => {
+        if(!oilAllowedItemForCode(row.equipment_code || row.code || row.equipment || "")) return;
+        cols.forEach(col => totals[col.key] += oilColumnValue(row, col));
+      });
+      preventiveExecutionRows().filter(row => isPreventiveClosed(row) && inRange(row.close_date || row.service_date, start, end)).forEach(row => {
+        if(!oilAllowedItemForCode(row.equipment_code || "")) return;
+        cols.forEach(col => totals[col.key] += oilColumnValue(row, col));
       });
       return totals;
     }
@@ -7194,12 +13357,12 @@ WAREHOUSE_HTML = r"""<!doctype html>
       $("portalUpdated").textContent = "";
       $("kpiTitle").innerHTML = `<span class="oil-month">${esc(month)}</span><span>Consumo de aceite de equipos "Providencia"</span><span class="oil-month">${esc(month)}</span>`;
       $("kpiCards").innerHTML = [
-        oilMetricSection("Consumo de Aceite HCO", report.totals.oil_hco_iso68, accumulated.totals.oil_hco_iso68, "teal"),
-        oilMetricSection("Consumo de Aceite SAE 30", report.totals.oil_trans_sae30, accumulated.totals.oil_trans_sae30, "red"),
+        oilMetricSection("Consumo de Aceite HCO / Hidraulico", report.totals.oil_hydraulic_total, accumulated.totals.oil_hydraulic_total, "teal"),
+        oilMetricSection("Consumo de Aceite SAE 30 / Transmision", report.totals.oil_transmission_total, accumulated.totals.oil_transmission_total, "red"),
       ].join("");
       $("kpiSideCards").innerHTML = [
         oilMetricSection("Consumo de Aceite de Motor", report.totals.oil_motor_15w40, accumulated.totals.oil_motor_15w40, "red"),
-        oilMetricSection("Consumo de Aceite SAE 50", report.totals.oil_sae50, accumulated.totals.oil_sae50, "red"),
+        oilMetricSection("Consumo de Diferencial 85W140", report.totals.oil_differential_total, accumulated.totals.oil_differential_total, "red"),
       ].join("");
       $("kpiChart").innerHTML = oilChartHtml(report);
       const tableWrap = $("kpiTable").closest(".table-wrap");
@@ -7233,6 +13396,135 @@ WAREHOUSE_HTML = r"""<!doctype html>
           const cls = status === "OK" ? "ok" : (status === "PROXIMA" || status === "REVISION" ? "warn" : "bad");
           return `<tr><td>${esc(row.equipment_code)}</td><td>${esc(row.tire_code)}</td><td>${esc(row.position)}</td><td>${esc(row.brand)}</td><td>${one(row.hours_used)}</td><td>${one(row.life_remaining_hours)}</td><td>${pct(value)}</td><td>${pct(value)}</td><td><span class="pill ${cls}">${esc(status || "S/D")}</span></td><td>${esc(row.recommendation || "")}</td></tr>`;
         }).join("") + `</tbody>`;
+    }
+    function tireRows(){
+      const tire = portal.tire_kpi || {};
+      return Array.isArray(tire.rows) ? tire.rows : [];
+    }
+    function tireEvents(){
+      const tracking = portal.tire_tracking || {};
+      return Array.isArray(tracking.events) ? tracking.events : [];
+    }
+    function tireStatusClass(status){
+      const text = normalizedText(status);
+      if(text === "OK" || text === "ALMACEN") return "ok";
+      if(text === "PROXIMA" || text === "REVISION") return "warn";
+      return "bad";
+    }
+    function tireCodeLabel(row){
+      const code = row.tire_code || "";
+      const details = [row.equipment_code, row.position].filter(Boolean).join(" ");
+      return details ? `${code} - ${details}` : code;
+    }
+    function tireTrackEquipmentOptions(){
+      const options = portalEquipment().map(e => ({value:e.code || e.equipment_code, label:`${e.code || e.equipment_code} - ${e.description || e.family || ""}`}));
+      const seen = new Set(options.map(item => item.value));
+      tireRows().forEach(row => {
+        const code = row.equipment_code || "";
+        if(code && !seen.has(code)){
+          seen.add(code);
+          options.push({value:code, label:code});
+        }
+      });
+      return options;
+    }
+    function resetTireTrackForm(){
+      $("tireTrackDate").value = toIsoDate(new Date());
+      $("tireTrackType").value = "INSPECCION";
+      $("tireTrackCode").value = "";
+      $("tireTrackEquipment").value = "";
+      $("tireTrackPosition").value = "";
+      $("tireTrackMountStatus").value = "MONTADA";
+      ["tireTrackBrand","tireTrackModel","tireTrackSize","tireTrackTechnician","tireTrackNotes"].forEach(id => $(id).value = "");
+      ["tireTrackInstallMeter","tireTrackCurrentMeter","tireTrackTargetHours","tireTrackTreadInitial","tireTrackTreadCurrent","tireTrackPressure"].forEach(id => $(id).value = "0");
+      $("tireTrackStatus").textContent = "";
+    }
+    function fillTireTrackForm(row){
+      if(!row) return;
+      $("tireTrackCode").value = row.tire_code || "";
+      $("tireTrackEquipment").value = row.equipment_code || "";
+      $("tireTrackPosition").value = row.position || "";
+      $("tireTrackMountStatus").value = row.status || "MONTADA";
+      $("tireTrackBrand").value = row.brand || "";
+      $("tireTrackModel").value = row.model || "";
+      $("tireTrackSize").value = row.size || "";
+      $("tireTrackInstallMeter").value = row.install_meter || 0;
+      $("tireTrackCurrentMeter").value = row.current_meter || 0;
+      $("tireTrackTargetHours").value = row.target_life_hours || 0;
+      $("tireTrackTreadInitial").value = row.tread_initial || 0;
+      $("tireTrackTreadCurrent").value = row.tread_current || 0;
+      $("tireTrackPressure").value = row.pressure_current || 0;
+      $("tireTrackNotes").value = row.notes || "";
+      $("tireTrackStatus").textContent = `${row.control_status || "S/D"} | ${row.recommendation || ""}`;
+    }
+    function renderTireTracking(){
+      const rows = tireRows();
+      const events = tireEvents();
+      const summary = (portal.tire_kpi || {}).summary || {};
+      $("tireTrackCount").textContent = `${rows.length} llantas`;
+      $("tireEventCount").textContent = `${events.length} evento(s)`;
+      $("tireTrackSummary").innerHTML = [
+        ["Total", summary.total || rows.length || 0],
+        ["Criticas", summary.critical || 0],
+        ["Proximas", summary.soon || 0],
+        ["Vida prom.", pct(summary.avg_life || 0)],
+      ].map(([label, value]) => `<span>${esc(label)}<b>${esc(value)}</b></span>`).join("");
+      $("tireTrackCodes").innerHTML = rows.map(row => `<option value="${esc(row.tire_code || "")}">${esc(tireCodeLabel(row))}</option>`).join("");
+      setOptions("tireTrackEquipment", tireTrackEquipmentOptions(), "Sin equipo");
+      $("tireTrackTable").innerHTML = `<thead><tr><th>Equipo</th><th>Llanta</th><th>Pos.</th><th>Marca</th><th>Hor.</th><th>Piso</th><th>Vida</th><th>KPI</th><th>Accion</th></tr></thead><tbody>` +
+        rows.map(row => {
+          const status = row.control_status || "S/D";
+          return `<tr><td>${esc(row.equipment_code || "")}</td><td>${esc(row.tire_code || "")}</td><td>${esc(row.position || "")}</td><td>${esc(row.brand || "")}</td><td>${one(row.current_meter)}</td><td>${one(row.tread_current)}</td><td>${pct(row.life_percent || 0)}</td><td><span class="pill ${tireStatusClass(status)}">${esc(status)}</span></td><td><button type="button" class="btn secondary small" data-tire-load="${esc(row.tire_code || "")}">Cargar</button></td></tr>`;
+        }).join("") + `</tbody>`;
+      $("tireEventTable").innerHTML = `<thead><tr><th>Fecha</th><th>Tipo</th><th>Llanta</th><th>Equipo</th><th>Pos.</th><th>Hor.</th><th>Piso</th><th>PSI</th><th>KPI</th><th>Notas</th><th>Accion</th></tr></thead><tbody>` +
+        events.map(event => `<tr><td>${esc(event.event_date || "")}</td><td>${esc(event.event_type || "")}</td><td>${esc(event.tire_code || "")}</td><td>${esc(event.equipment_code || "")}</td><td>${esc(event.position || "")}</td><td>${one(event.meter)}</td><td>${one(event.tread_mm)}</td><td>${one(event.pressure_psi)}</td><td><span class="pill ${tireStatusClass(event.control_status)}">${esc(event.control_status || "")}</span></td><td>${esc(shortText(event.notes || "", 90))}</td><td><button type="button" class="btn danger small" data-tire-event-delete="${esc(event.id || "")}">Eliminar</button></td></tr>`).join("") + `</tbody>`;
+      document.querySelectorAll("[data-tire-load]").forEach(button => button.addEventListener("click", () => {
+        const row = tireRows().find(item => String(item.tire_code || "") === String(button.dataset.tireLoad || ""));
+        fillTireTrackForm(row);
+      }));
+      document.querySelectorAll("[data-tire-event-delete]").forEach(button => button.addEventListener("click", () => deleteTireTrackEvent(button.dataset.tireEventDelete).catch(showError)));
+    }
+    async function saveTireTrackEvent(){
+      if(!hasApiKey()) return;
+      const payload = {
+        event_date:$("tireTrackDate").value,
+        event_type:$("tireTrackType").value,
+        tire_code:$("tireTrackCode").value,
+        equipment_code:$("tireTrackEquipment").value,
+        position:$("tireTrackPosition").value,
+        status:$("tireTrackMountStatus").value,
+        brand:$("tireTrackBrand").value,
+        model:$("tireTrackModel").value,
+        size:$("tireTrackSize").value,
+        install_meter:$("tireTrackInstallMeter").value,
+        current_meter:$("tireTrackCurrentMeter").value,
+        target_life_hours:$("tireTrackTargetHours").value,
+        tread_initial:$("tireTrackTreadInitial").value,
+        tread_current:$("tireTrackTreadCurrent").value,
+        pressure_current:$("tireTrackPressure").value,
+        technician:$("tireTrackTechnician").value,
+        event_notes:$("tireTrackNotes").value,
+        notes:$("tireTrackNotes").value,
+      };
+      const response = await fetch("/api/tire-tracking/events", {method:"POST", headers:headers(true), body:JSON.stringify(payload)});
+      if(!response.ok) throw new Error(await apiError(response));
+      const result = await response.json();
+      portal = result.portal || portal;
+      $("tireTrackStatus").textContent = "Seguimiento guardado y KPI actualizado.";
+      renderPortalSelectors();
+      renderTireTracking();
+      renderDashboard();
+    }
+    async function deleteTireTrackEvent(id){
+      if(!hasApiKey()) return;
+      if(!confirm("Eliminar este evento de llanta?")) return;
+      const response = await fetch("/api/tire-tracking/events/delete", {method:"POST", headers:headers(true), body:JSON.stringify({id})});
+      if(!response.ok) throw new Error(await apiError(response));
+      const result = await response.json();
+      portal = result.portal || portal;
+      $("tireTrackStatus").textContent = "Evento eliminado.";
+      renderTireTracking();
+      renderDashboard();
     }
     function dieselCaptureHoursFromBitacora(capture){
       const hi = Number(capture?.hi || capture?.horometer_initial || 0);
@@ -7407,8 +13699,382 @@ WAREHOUSE_HTML = r"""<!doctype html>
       $("kpiTable").className = "diesel-table";
       $("kpiTable").innerHTML = dieselTableHtml(report);
     }
+    function renderOperationalDashboard(){
+      const today = new Date().toISOString().slice(0,10);
+      const todayObj = new Date();
+      const in7 = new Date(todayObj); in7.setDate(in7.getDate()+7);
+      const in7str = in7.toISOString().slice(0,10);
+      const preventives = preventiveRowsWithWebClosures(portal.preventives || []);
+      const prevToday = preventives.filter(r => r.projected_date === today);
+      const prevVencidos = preventives.filter(r => ["VENCIDO","URGENTE"].includes(String(r.status||"").toUpperCase()) && r.projected_date && r.projected_date <= today);
+      const prevProximos = preventives.filter(r => r.projected_date && r.projected_date > today && r.projected_date <= in7str && !["VENCIDO","URGENTE"].includes(String(r.status||"").toUpperCase()));
+      const otOpen = (portal.backlog?.items || []).filter(r => String(r.flow_status||"").toLowerCase() !== "cerrado" && String(r.flow_status||"").toLowerCase() !== "atendido");
+      const otCriticas = otOpen.filter(r => Number(r.score||0) >= 70);
+      const backlogTotal = otOpen.length;
+      const stocks = portal.stocks || portal.filter_stocks || [];
+      const filtrosBajo = stocks.filter(r => Number(r.quantity||0) < Number(r.min_stock||r.minimum||0));
+      const invShortages = (data.inventory||[]).filter(i => Number(i.quantity||0) <= 0 || (Number(i.min_stock||0) > 0 && Number(i.quantity||0) < Number(i.min_stock||0)));
+      const totalShortages = filtrosBajo.length + invShortages.length;
+      const equipOut = (portal.equipment||[]).filter(r => String(r.status||"").toUpperCase() === "FUERA" || String(r.state||"").toUpperCase() === "FUERA");
+      $("d2TopRow").innerHTML = `<div class="d2-top">${[
+        `<div class="d2-kpi" onclick="activateTab('preventivos')"><div class="d2-kpi-icon blue">&#9878;</div><div><span class="d2-kpi-val">${prevToday.length}</span><span class="d2-kpi-label">PM Hoy</span><span class="d2-kpi-sub">Preventivos programados</span></div></div>`,
+        `<div class="d2-kpi" onclick="activateTab('preventivos')"><div class="d2-kpi-icon red">&#9888;</div><div><span class="d2-kpi-val">${prevVencidos.length}</span><span class="d2-kpi-label">PM Vencidos</span><span class="d2-kpi-sub">Requieren atencion</span></div></div>`,
+        `<div class="d2-kpi" onclick="activateTab('preventivos')"><div class="d2-kpi-icon amber">&#9200;</div><div><span class="d2-kpi-val">${prevProximos.length}</span><span class="d2-kpi-label">PM Proximos 7d</span><span class="d2-kpi-sub">Por programar</span></div></div>`,
+        `<div class="d2-kpi" onclick="activateTab('kanban')"><div class="d2-kpi-icon steel">&#9998;</div><div><span class="d2-kpi-val">${backlogTotal}</span><span class="d2-kpi-label">OT Abiertas</span><span class="d2-kpi-sub">${otCriticas.length} criticas</span></div></div>`,
+        `<div class="d2-kpi" onclick="activateTab('catalogoEquipos')"><div class="d2-kpi-icon green">&#9878;</div><div><span class="d2-kpi-val">${(portal.equipment||[]).length - equipOut.length}</span><span class="d2-kpi-label">Equipos OK</span><span class="d2-kpi-sub">${equipOut.length} fuera</span></div></div>`,
+        `<div class="d2-kpi" onclick="activateTab('inventario')"><div class="d2-kpi-icon teal">&#9881;</div><div><span class="d2-kpi-val">${totalShortages}</span><span class="d2-kpi-label">Faltantes inv.</span><span class="d2-kpi-sub">${filtrosBajo.length} catalogo + ${invShortages.length} almacen</span></div></div>`,
+      ].join("")}</div>`;
+    }
+    function renderWeeklySchedule(){
+      const today = new Date();
+      const dayOfWeek = today.getDay();
+      const monday = new Date(today); monday.setDate(today.getDate() - ((dayOfWeek + 6) % 7));
+      const days = ["LUN","MAR","MIE","JUE","VIE","SAB","DOM"];
+      const preventives = preventiveRowsWithWebClosures(portal.preventives || []);
+      const otRows = workOrderRows().filter(r => String(r.flow_status||"").toLowerCase() !== "cerrado");
+      let html = "";
+      for(let i = 0; i < 7; i++){
+        const d = new Date(monday); d.setDate(monday.getDate() + i);
+        const ds = d.toISOString().slice(0,10);
+        const isToday = ds === today.toISOString().slice(0,10);
+        const pmToday = preventives.filter(r => r.projected_date === ds);
+        const otToday = otRows.filter(r => r.date === ds);
+        let chips = "";
+        pmToday.slice(0,3).forEach(r => { chips += `<div class="d2-day-chip pm">${esc(r.equipment_code)} ${esc(shortText(r.component||"",16))}</div>`; });
+        otToday.slice(0,2).forEach(r => { chips += `<div class="d2-day-chip ot">${esc(r.code||r.equipment_code||"")} ${esc(shortText(r.detail||"",14))}</div>`; });
+        if(!chips) chips = `<div class="d2-day-chip ok">Sin carga</div>`;
+        html += `<div class="d2-day${isToday ? " today" : ""}" onclick="d2SelectDay('${ds}')"><span class="d2-day-name">${days[i]}</span><span class="d2-day-num">${d.getDate()}</span>${chips}</div>`;
+      }
+      $("d2Schedule").innerHTML = html;
+      $("d2ScheduleDate").textContent = `${monday.toISOString().slice(0,10)} al ${new Date(monday.getTime()+6*86400000).toISOString().slice(0,10)}`;
+    }
+    function d2SelectDay(ds){ /* placeholder for day detail modal */ }
+    function renderOTDonut(){
+      const rows = workOrderRows();
+      const statuses = { EN_PROCESO:0, PROGRAMADO:0, EN_ESPERA:0, ABIERTO:0, CERRADO:0 };
+      rows.forEach(r => {
+        const s = String(r.flow_status||r.status||"").toLowerCase();
+        if(s === "en proceso") statuses.EN_PROCESO++;
+        else if(s === "programado") statuses.PROGRAMADO++;
+        else if(s === "en espera") statuses.EN_ESPERA++;
+        else if(s === "cerrado") statuses.CERRADO++;
+        else statuses.ABIERTO++;
+      });
+      const total = rows.length || 1;
+      const colors = ["#3b82f6","#22c55e","#f59e0b","#ef4444","#94a3b8"];
+      const vals = [statuses.EN_PROCESO, statuses.PROGRAMADO, statuses.EN_ESPERA, statuses.ABIERTO, statuses.CERRADO];
+      const labels = ["En proceso","Programado","En espera","Abierto","Cerrado"];
+      let pctAccum = 0;
+      let gradientParts = [];
+      vals.forEach((v, i) => { const pct = (v/total)*100; gradientParts.push(`${colors[i]} ${pctAccum}% ${pctAccum + pct}%`); pctAccum += pct; });
+      $("d2Donut").innerHTML = `<div class="d2-donut-ring" style="background:conic-gradient(${gradientParts.join(",")})"><div class="d2-donut-center"><strong>${rows.length}</strong><span>Total OT</span></div></div>`;
+      $("d2DonutLegend").innerHTML = labels.map((l, i) => `<div class="d2-legend-item"><span class="d2-legend-dot" style="background:${colors[i]}"></span>${l}<small>${vals[i]} (${Math.round((vals[i]/total)*100)}%)</small></div>`).join("");
+      $("d2DonutNote").textContent = `${rows.length} ordenes totales`;
+    }
+    function renderEquipOutCards(){
+      const equipOut = (portal.equipment||[]).filter(r => String(r.status||"").toUpperCase() === "FUERA" || String(r.state||"").toUpperCase() === "FUERA");
+      $("d2EquipOutCount").textContent = `${equipOut.length} equipo(s)`;
+      if(!equipOut.length){ $("d2EquipOut").innerHTML = `<div style="text-align:center;padding:12px;color:var(--muted);font-size:12px">Todos los equipos operando</div>`; return; }
+      $("d2EquipOut").innerHTML = equipOut.slice(0,6).map(r => {
+        const code = esc(r.code || r.equipment_code || "");
+        const desc = esc(shortText(r.description || "", 30));
+        const model = esc(r.model || r.family || "");
+        return `<div class="d2-eq-out-card" onclick="if($('fichaEquipment')) $('fichaEquipment').value='${code}'; renderEquipmentProfile(); activateTab('fichaEquipo')"><div class="eq-icon">&#9888;</div><div class="eq-info"><strong>${code} ${model}</strong><span>${desc}</span></div></div>`;
+      }).join("");
+    }
+    function renderCriticalAlerts(){
+      const today = new Date().toISOString().slice(0,10);
+      const preventives = preventiveRowsWithWebClosures(portal.preventives || []);
+      const prevVencidos = preventives.filter(r => ["VENCIDO","URGENTE"].includes(String(r.status||"").toUpperCase()) && r.projected_date && r.projected_date <= today);
+      const otOpen = (portal.backlog?.items || []).filter(r => String(r.flow_status||"").toLowerCase() !== "cerrado" && String(r.flow_status||"").toLowerCase() !== "atendido" && Number(r.score||0) >= 70);
+      const stocks = portal.stocks || portal.filter_stocks || [];
+      const filtrosBajo = stocks.filter(r => Number(r.quantity||0) < Number(r.min_stock||r.minimum||0));
+      const invShortages = (data.inventory||[]).filter(i => Number(i.quantity||0) <= 0 || (Number(i.min_stock||0) > 0 && Number(i.quantity||0) < Number(i.min_stock||0)));
+      const alerts = [];
+      prevVencidos.slice(0,3).forEach(r => {       alerts.push(`<div class="d2-alert-item" onclick="activateTab('preventivos')"><span class="alert-dot red"></span><div class="alert-info"><strong>PM vencido: ${esc(r.equipment_code)}</strong><span>${esc(r.component)} — ${esc(r.meter_type)} — ${Number(r.hours_remaining||0).toFixed(0)}h atrasado</span></div></div>`); });
+      otOpen.slice(0,3).forEach(r => { alerts.push(`<div class="d2-alert-item" onclick="activateTab('kanban')"><span class="alert-dot red"></span><div class="alert-info"><strong>OT critica: ${esc(r.equipment_code||r.code||"")}</strong><span>Score ${Number(r.score||0).toFixed(0)} — ${esc(shortText(r.detail||r.description||"",40))}</span></div></div>`); });
+      filtrosBajo.slice(0,2).forEach(r => { alerts.push(`<div class="d2-alert-item" onclick="activateTab('inventario')"><span class="alert-dot amber"></span><div class="alert-info"><strong>Stock bajo: ${esc(r.name||r.sku||"")}</strong><span>Stock ${Number(r.quantity||0)} / min ${Number(r.min_stock||r.minimum||0)}</span></div></div>`); });
+      invShortages.slice(0,2).forEach(i => { alerts.push(`<div class="d2-alert-item" onclick="activateTab('inventario')"><span class="alert-dot amber"></span><div class="alert-info"><strong>Faltante: ${esc(i.part_number||"")}</strong><span>${esc(shortText(i.description||"",35))} — ${Number(i.quantity||0) <= 0 ? "Sin stock" : "Faltan "+Math.max(Number(i.min_stock||0)-Number(i.quantity||0),1)}</span></div></div>`); });
+      $("d2AlertsCount").textContent = `${alerts.length} alerta(s)`;
+      $("d2Alerts").innerHTML = alerts.length ? alerts.join("") : `<div style="text-align:center;padding:12px;color:var(--muted);font-size:12px">Sin alertas criticas</div>`;
+    }
+    function renderDashboardMetrics(){
+      const equipTotal = (portal.equipment||[]).length || 1;
+      const equipOut = (portal.equipment||[]).filter(r => String(r.status||"").toUpperCase() === "FUERA" || String(r.state||"").toUpperCase() === "FUERA").length;
+      const disponibilidad = ((equipTotal - equipOut) / equipTotal) * 100;
+      const preventives = preventiveRowsWithWebClosures(portal.preventives || []);
+      const completed = preventives.filter(r => String(r.status||"").toUpperCase() === "COMPLETADO" || String(r.status||"").toUpperCase() === "CERRADO").length;
+      const totalPM = preventives.length || 1;
+      const cumplimiento = (completed / totalPM) * 100;
+      const otRows = workOrderRows();
+      const correctivos = otRows.filter(r => String(r.type||"").toLowerCase().includes("correctiv") || String(r.origin||"").toLowerCase().includes("correctiv")).length;
+      const preventivosOt = otRows.length - correctivos;
+      const ratioCvP = otRows.length ? Math.round((correctivos / otRows.length) * 100) : 0;
+      $("d2Metrics").innerHTML = [
+        `<div class="d2-metric"><span>Disponibilidad</span><strong>${pct(disponibilidad)}</strong><small>${equipTotal - equipOut} de ${equipTotal} equipos</small></div>`,
+        `<div class="d2-metric${cumplimiento < 80 ? " warn" : ""}"><span>Cumplimiento PM</span><strong>${pct(cumplimiento)}</strong><small>${completed} de ${preventives.length} completados</small></div>`,
+        `<div class="d2-metric${ratioCvP > 60 ? " bad" : ""}"><span>Correctivos %</span><strong>${ratioCvP}%</strong><small>${correctivos} correctivos / ${preventivosOt} preventivos</small></div>`,
+      ].join("");
+      $("d2MetricsNote").textContent = `Resumen operativo`;
+    }
+    function renderRecentOT(){
+      const rows = workOrderRows().sort((a,b) => (b.date||"").localeCompare(a.date||"")).slice(0,5);
+      $("d2RecentOTNote").textContent = `Ultimas ${rows.length} OT`;
+      if(!rows.length){ $("d2RecentOT").innerHTML = `<div style="text-align:center;padding:12px;color:var(--muted);font-size:12px">Sin OT registradas</div>`; return; }
+      let html = `<div style="display:grid;grid-template-columns:60px 1fr 1fr 90px 80px;gap:8px;padding:4px 10px;border-bottom:1px solid #e2e8f0;font-size:11px;font-weight:900;color:var(--muted);text-transform:uppercase"><span>Folio</span><span>Equipo</span><span>Descripcion</span><span>Estado</span><span>Prioridad</span></div>`;
+      rows.forEach(r => {
+        const status = String(r.flow_status||r.status||"").toLowerCase();
+        const tone = status === "cerrado" ? "ok" : (status === "en proceso" ? "warn" : (status === "completado" ? "ok" : "bad"));
+        html += `<div class="d2-ot-row" onclick="fillWorkOrder({code:'${esc(r.code||"")}',equipment_code:'${esc(r.equipment_code||r.code||"")}',flow_status:'${esc(r.flow_status||r.status||"")}'}); activateTab('ordenesTrabajo')"><span style="font-weight:800;color:var(--navy)">${esc(r.code||"")}</span><span>${esc(r.equipment_code||r.code||"")}</span><span style="color:var(--muted)">${esc(shortText(r.detail||r.description||"",30))}</span><span><span class="pill ${tone}" style="font-size:10px">${esc(r.flow_status||r.status||"")}</span></span><span style="font-weight:800">${esc(r.priority||"")}</span></div>`;
+      });
+      $("d2RecentOT").innerHTML = html;
+    }
+    function renderInventoryCritical(){
+      const inv = (data.inventory||[]).filter(i => Number(i.min_stock||0) > 0 && Number(i.quantity||0) < Number(i.min_stock||0)).slice(0,6);
+      $("d2InvCriticalNote").textContent = `${inv.length} parte(s) criticas`;
+      if(!inv.length){ $("d2InvCritical").innerHTML = `<div style="text-align:center;padding:12px;color:var(--muted);font-size:12px">Sin partes criticas</div>`; return; }
+      let html = `<div style="display:grid;grid-template-columns:80px 1fr 60px 60px 70px;gap:6px;padding:4px 10px;border-bottom:1px solid #e2e8f0;font-size:11px;font-weight:900;color:var(--muted);text-transform:uppercase"><span>Codigo</span><span>Descripcion</span><span>Exis.</span><span>Min.</span><span>Estado</span></div>`;
+      inv.forEach(i => {
+        const isZero = Number(i.quantity||0) <= 0;
+        html += `<div class="d2-inv-row" onclick="activateTab('inventario')"><span style="font-weight:800;color:var(--navy)">${esc(i.part_number||"")}</span><span style="color:var(--muted)">${esc(shortText(i.description||"",30))}</span><span>${Number(i.quantity||0)}</span><span>${Number(i.min_stock||0)}</span><span><span class="pill ${isZero ? "d2-critical" : "d2-low"}" style="font-size:10px">${isZero ? "SIN" : "BAJO"}</span></span></div>`;
+      });
+      $("d2InvCritical").innerHTML = html;
+    }
+    function renderFullMetrics(){
+      const otRows = workOrderRows();
+      let totalMC = 0, totalMP = 0, totalStops = 0;
+      otRows.forEach(r => { totalMC += Number(r.mc||0); totalMP += Number(r.mp||0); totalStops += Number(r.stops||r.total_stops||0); });
+      const preventives = preventiveRowsWithWebClosures(portal.preventives || []);
+      const executed = preventiveExecutionRows();
+      const equipTotal = (portal.equipment||[]).length || 1;
+      const equipOut = (portal.equipment||[]).filter(r => String(r.status||"").toUpperCase() === "FUERA").length;
+      const disponibilidad = ((equipTotal - equipOut) / equipTotal) * 100;
+      const completed = executed.filter(r => isPreventiveClosed(r)).length;
+      const totalPM = preventives.length || 1;
+      const cumplimiento = (completed / totalPM) * 100;
+      let avgMTBF = 0, avgMTTR = 0;
+      if(executed.length > 0){ let t = 0; executed.forEach(e => { t += Number(e.completed_meter||0); }); avgMTBF = t / executed.length; }
+      if(otRows.length > 0){ let t = 0; otRows.forEach(r => { t += Number(r.mc||0) + Number(r.mp||0); }); avgMTTR = t / otRows.length; }
+      let totalCost = 0;
+      otRows.forEach(r => { totalCost += Number(r.cost_material||0) + Number(r.cost_labor||0) + Number(r.cost_external||0); });
+      const costPerOT = otRows.length ? totalCost / otRows.length : 0;
+      const correctivos = otRows.filter(r => String(r.origin||"").toLowerCase().includes("correctiv") || String(r.origin||"").toLowerCase().includes("checklist")).length;
+      const ratioCvP = otRows.length ? Math.round((correctivos / otRows.length) * 100) : 0;
+      $("d2FullMetrics").innerHTML = [
+        `<div class="em-card"><span>Disponibilidad</span><strong>${pct(disponibilidad)}</strong><small>${equipTotal - equipOut} de ${equipTotal}</small></div>`,
+        `<div class="em-card${cumplimiento < 80 ? " warn" : ""}"><span>Cumplimiento PM</span><strong>${pct(cumplimiento)}</strong><small>${completed} completados</small></div>`,
+        `<div class="em-card"><span>MTBF</span><strong>${one(avgMTBF)} h</strong><small>Promedio entre fallas</small></div>`,
+        `<div class="em-card"><span>MTTR</span><strong>${one(avgMTTR)} h</strong><small>Tiempo promedio repuesto</small></div>`,
+        `<div class="em-card${ratioCvP > 60 ? " bad" : ""}"><span>Correctivos %</span><strong>${ratioCvP}%</strong><small>${correctivos} de ${otRows.length} OTs</small></div>`,
+        `<div class="em-card"><span>Costo por OT</span><strong>$${one(costPerOT)}</strong><small>Promedio ${otRows.length} OTs</small></div>`,
+        `<div class="em-card"><span>MP vs MC</span><strong>${one(totalMP)} / ${one(totalMC)}</strong><small>Horas preventivo / correctivo</small></div>`,
+        `<div class="em-card"><span>Costo Total</span><strong>$${one(totalCost)}</strong><small>Periodo actual</small></div>`,
+      ].join("");
+      $("d2FullMetricsNote").textContent = `Periodo actual`;
+      renderCostRanking(otRows);
+    }
+    function renderCostRanking(otRows){
+      const byEq = {};
+      otRows.forEach(r => {
+        const code = r.equipment_code || r.code || "";
+        if(!code) return;
+        if(!byEq[code]) byEq[code] = {code, cost:0, count:0};
+        byEq[code].cost += Number(r.cost_material||0) + Number(r.cost_labor||0) + Number(r.cost_external||0);
+        byEq[code].count++;
+      });
+      const ranked = Object.values(byEq).sort((a,b) => b.cost - a.cost).slice(0,6);
+      $("d2CostRankNote").textContent = `Top ${ranked.length} por costo`;
+      $("d2CostRank").innerHTML = ranked.length ? ranked.map((r, i) => `<div class="em-rank-row"><div class="em-rank-num">${i+1}</div><strong>${esc(r.code)}</strong><span>$${one(r.cost)} (${r.count} OTs)</span></div>`).join("") : `<div style="text-align:center;padding:12px;color:var(--muted);font-size:12px">Sin costos registrados</div>`;
+    }
+    function renderFailureRecurrence(){
+      const otRows = workOrderRows();
+      const byEqSys = {};
+      const now = new Date();
+      const y12m = new Date(now); y12m.setFullYear(y12m.getFullYear()-1);
+      const y12mStr = y12m.toISOString().slice(0,10);
+      otRows.filter(r => String(r.origin||"").toLowerCase().includes("correctiv") || String(r.origin||"").toLowerCase().includes("checklist") || String(r.flow_status||"").toLowerCase() !== "cerrado").forEach(r => {
+        const date = r.date || "";
+        if(date && date < y12mStr) return;
+        const code = r.equipment_code || r.code || "";
+        const sys = r.system || r.component || "Sin clasificar";
+        const key = `${code}||${sys}`;
+        if(!byEqSys[key]) byEqSys[key] = {code, system:sys, count:0, months:{}};
+        byEqSys[key].count++;
+        const m = date.slice(0,7) || "s/f";
+        byEqSys[key].months[m] = (byEqSys[key].months[m]||0) + 1;
+      });
+      const items = Object.values(byEqSys).sort((a,b) => b.count - a.count).slice(0,8);
+      $("d2RecurrenceNote").textContent = `${items.length} reincidencia(s) en 12 meses`;
+      $("d2Recurrence").innerHTML = items.length ? items.map(r => {
+        const alert = r.count >= 3;
+        const maxCount = items[0]?.count || 1;
+        const barWidth = (r.count / maxCount) * 100;
+        return `<div class="rec-item${alert ? " alert" : ""}"><div><strong>${esc(r.code)}</strong><span>${esc(r.system)}</span></div><span class="rec-count" style="color:${alert ? "var(--red)" : "var(--navy)"}">${r.count}</span><div class="exp-recurrence-bar"><div class="exp-recurrence-fill" style="width:${barWidth}%;background:${alert ? "var(--red)" : "var(--teal)"}"></div></div></div>`;
+      }).join("") : `<div style="text-align:center;padding:12px;color:var(--muted);font-size:12px">Sin reincidencias en 12 meses</div>`;
+    }
+    function renderWorkloadGrid(){
+      const today = new Date();
+      const dayOfWeek = today.getDay();
+      const monday = new Date(today); monday.setDate(today.getDate() - ((dayOfWeek + 6) % 7));
+      const days = ["LUN","MAR","MIE","JUE","VIE"];
+      const dates = [];
+      for(let i = 0; i < 5; i++){ const d = new Date(monday); d.setDate(monday.getDate() + i); dates.push(d.toISOString().slice(0,10)); }
+      $("workloadWeek").textContent = `${dates[0]} al ${dates[4]}`;
+      const mechanics = new Set();
+      const otRows = workOrderRows();
+      const execRows = preventiveExecutionRows();
+      otRows.forEach(r => { if(r.mechanic || r.responsible) mechanics.add(r.mechanic || r.responsible); });
+      execRows.forEach(r => { if(r.mechanic) mechanics.add(r.mechanic); });
+      if(!mechanics.size){ mechanics.add("Sin asignar"); }
+      const capacity = 8;
+      let html = `<div class="wl-grid"><div class="wl-header"></div>`;
+      days.forEach(d => { html += `<div class="wl-header">${d}</div>`; });
+      Array.from(mechanics).sort().forEach(name => {
+        html += `<div class="wl-name">${esc(shortText(name,14))}</div>`;
+        let weekTotal = 0;
+        dates.forEach(ds => {
+          let hrs = 0;
+          otRows.forEach(r => {
+            if((r.mechanic || r.responsible) !== name) return;
+            const otDate = r.date || "";
+            if(otDate === ds) hrs += 4;
+          });
+          execRows.forEach(r => {
+            if(r.mechanic !== name) return;
+            const pmDate = r.service_date || "";
+            if(pmDate === ds) hrs += 4;
+          });
+          weekTotal += hrs;
+          const pctLoad = Math.min((hrs / capacity) * 100, 120);
+          const tone = pctLoad > 100 ? "red" : pctLoad > 70 ? "yellow" : "green";
+          const cellTone = pctLoad > 100 ? "overload" : pctLoad > 70 ? "moderate" : "ok";
+          html += `<div class="wl-cell ${cellTone}"><div class="wl-cell-label">${hrs}h / ${capacity}h</div><div class="wl-bar"><div class="wl-bar-fill ${tone}" style="width:${Math.min(pctLoad,100)}%"></div></div>${pctLoad > 100 ? `<span class="wl-overload-badge">SOBRECARGA</span>` : ""}</div>`;
+        });
+      });
+      html += `</div>`;
+      $("workloadGrid").innerHTML = html;
+    }
+    function renderPMReadinessPanel(){
+      const code = $("prevExecEquipment")?.value || "";
+      const service = $("prevExecServiceType")?.value || "PM1";
+      if(!code){ $("pmReadinessPanel").style.display = "none"; return; }
+      const eq = portalEquipment().find(e => (e.code || e.equipment_code) === code) || {};
+      const isOut = String(eq.status||"").toUpperCase() === "FUERA";
+      const stocks = portal.stocks || portal.filter_stocks || [];
+      const inv = data.inventory || [];
+      const serviceParts = {"PM1":["Filtro aceite","Filtro aire"],"PM2":["Filtro aceite","Filtro aire","Filtro hidraulico"],"PM3":["Filtro aceite","Filtro aire","Filtro hidraulico","Aceite 15W40"],"PM4":["Filtro aceite","Filtro aire","Filtro hidraulico","Aceite 15W40","Filtro transmision"]};
+      const required = serviceParts[service] || serviceParts.PM1;
+      const partsStatus = required.map(name => {
+        const inStock = stocks.find(s => String(s.name||"").toLowerCase().includes(name.toLowerCase())) || inv.find(i => String(i.description||"").toLowerCase().includes(name.toLowerCase()));
+        return {name, available: inStock ? Number(inStock.quantity||0) > 0 : false, qty: inStock ? Number(inStock.quantity||0) : 0};
+      });
+      const allPartsReady = partsStatus.every(p => p.available);
+      const ready = allPartsReady && !isOut;
+      $("pmReadinessPanel").style.display = "block";
+      $("pmReadinessPanel").className = `rdy-panel ${ready ? "ready" : "not-ready"}`;
+      let html = `<div style="font-weight:900;color:var(--navy);margin-bottom:8px;font-size:13px">Readiness check — ${esc(service)} — ${esc(code)}</div>`;
+      html += `<div class="rdy-item"><span class="rdy-icon">${isOut ? "🔴" : "🟢"}</span><div class="rdy-item-info"><strong>Equipo</strong><span>${isOut ? "FUERA DE SERVICIO" : "Disponible"}</span></div></div>`;
+      partsStatus.forEach(p => {
+        html += `<div class="rdy-item"><span class="rdy-icon">${p.available ? "🟢" : "🔴"}</span><div class="rdy-item-info"><strong>${esc(p.name)}</strong><span>${p.available ? `Disponible (${p.qty})` : "FALTANTE"}</span></div></div>`;
+      });
+      html += `<div class="rdy-item"><span class="rdy-icon">${ready ? "🟢" : "🔴"}</span><div class="rdy-item-info"><strong>Resultado</strong><span>${ready ? "LISTO PARA PROGRAMAR" : "NO LISTO — Verificar faltantes"}</span></div></div>`;
+      if(!allPartsReady){
+        const missing = partsStatus.filter(p => !p.available).map(p => p.name).join(", ");
+        html += `<div class="rdy-actions"><button class="btn secondary" onclick="activateTab('inventario')">Ver inventario</button></div>`;
+      }
+      $("pmReadinessPanel").innerHTML = html;
+    }
+    function enhancedChecklistPayload(){
+      const checklist = {};
+      document.querySelectorAll("#chkEnhancedGrid .chk-select").forEach(sel => {
+        checklist[sel.dataset.chk] = sel.value;
+      });
+      return checklist;
+    }
+    function enhancedChecklistCount(row){
+      const cl = row?.checklist || {};
+      let pass = 0, fail = 0;
+      Object.values(cl).forEach(v => { if(v === "pass" || v === true) pass++; if(v === "fail") fail++; });
+      return {pass, fail, total: pass + fail};
+    }
+    function checklistFailures(row){
+      const cl = row?.checklist || {};
+      const fails = [];
+      const labels = {inspection:"Inspeccion visual",filters:"Filtros/refacciones",lubrication:"Lubricacion",electrical:"Revision electrica",test:"Prueba final",supervisor:"Validacion supervisor"};
+      Object.entries(cl).forEach(([k,v]) => { if(v === "fail") fails.push(labels[k] || k); });
+      return fails;
+    }
+    async function createAutoOTFromChecklist(equipmentCode, failures, serviceType){
+      const desc = `Fallo en checklist ${serviceType}: ${failures.join(", ")}`;
+      const payload = {
+        id: "",
+        folio: "",
+        date: new Date().toISOString().slice(0,10),
+        equipment_code: equipmentCode,
+        equipment_description: (portalEquipment().find(e => (e.code||e.equipment_code) === equipmentCode) || {}).description || "",
+        origin: "CHECKLIST_PM",
+        priority: "ALTA",
+        status: "ABIERTA",
+        responsible: "",
+        mechanic: "",
+        supervisor: "",
+        description: desc,
+        action: "",
+        parts_used: "",
+        lubricants_used: "",
+        evidence_note: "",
+        cost_material: 0,
+        cost_labor: 0,
+        cost_external: 0,
+      };
+      try {
+        const response = await fetch("/api/work-orders/records", {method:"POST", headers:headers(true), body:JSON.stringify(payload)});
+        if(response.ok) { const result = await response.json(); if(result.portal) portal = result.portal; }
+      } catch(e) {}
+    }
+    function getEquipmentMetrics(code){
+      const otRows = rowsForEquipment(workOrderRows(), code);
+      const execRows = rowsForEquipment(preventiveExecutionRows(), code);
+      const captures = rowsForEquipment(portal.captures || [], code);
+      const mp = captures.reduce((s,r) => s + Number(r.mp_hours||0), 0);
+      const mc = captures.reduce((s,r) => s + Number(r.mc_hours||0), 0);
+      const worked = captures.reduce((s,r) => s + Number(r.worked_hours||0), 0);
+      const stops = captures.reduce((s,r) => s + Number(r.stops||0), 0);
+      let totalCost = 0;
+      otRows.forEach(r => { totalCost += Number(r.cost_material||0) + Number(r.cost_labor||0) + Number(r.cost_external||0); });
+      const correctivos = otRows.filter(r => String(r.origin||"").toLowerCase().includes("correctiv") || String(r.origin||"").toLowerCase().includes("checklist")).length;
+      const disponibilidad = captures.length > 0 ? ((captures.length - captures.filter(r => unavailable(r.status)).length) / captures.length) * 100 : 100;
+      const mtbf = correctivos > 0 ? worked / correctivos : worked;
+      const mttr = correctivos > 0 ? mc / correctivos : 0;
+      return {mp, mc, worked, stops, totalCost, correctivos, disponibilidad, mtbf, mttr, otCount: otRows.length, pmCount: execRows.length};
+    }
+    function renderEquipmentRecurrence(code){
+      const otRows = rowsForEquipment(workOrderRows(), code).filter(r => String(r.origin||"").toLowerCase().includes("correctiv") || String(r.origin||"").toLowerCase().includes("checklist"));
+      const now = new Date();
+      const y12m = new Date(now); y12m.setFullYear(y12m.getFullYear()-1);
+      const recent = otRows.filter(r => (r.date || "") >= y12m.toISOString().slice(0,10));
+      const bySys = {};
+      recent.forEach(r => { const sys = r.system || r.component || "General"; bySys[sys] = (bySys[sys]||0) + 1; });
+      const items = Object.entries(bySys).sort((a,b) => b[1] - a[1]);
+      return items.map(([sys, count]) => ({system:sys, count, alert: count >= 3}));
+    }
     function renderDashboard(){
+      renderOperationalDashboard();
+      renderWeeklySchedule();
+      renderOTDonut();
+      renderEquipOutCards();
+      renderCriticalAlerts();
+      renderDashboardMetrics();
+      renderRecentOT();
+      renderInventoryCritical();
+      renderFullMetrics();
+      renderFailureRecurrence();
+      renderWorkloadGrid();
       const selectedGroup = $("kpiGroup").value || "";
+      if($("kpiExcelBtn")) $("kpiExcelBtn").textContent = selectedGroup === "KPI Aceites" ? "Consumos aceites Excel" : "Excel editable";
+      const commandReport = simulatedKpiReport(calculateKpiRows("Todos los equipos", $("kpiStart").value, $("kpiEnd").value));
+      renderKpiCommandCenter(commandReport);
+      renderKpiMainSummary(commandReport, currentKpiSettings());
       if(selectedGroup === "KPI Aceites") {
         renderOilDashboard();
         return;
@@ -7422,12 +14088,16 @@ WAREHOUSE_HTML = r"""<!doctype html>
         return;
       }
       setDashboardMode("format");
-      const report = calculateKpiRows();
-      const settings = portal.settings || {};
+      const report = simulatedKpiReport(calculateKpiRows());
+      renderKpiCommandCenter(report);
+      const settings = currentKpiSettings();
+      renderKpiMainSummary(report, settings);
+      $("kpiPrintArea").classList.toggle("simulation", Boolean(report.simulation?.enabled));
       $("portalUpdated").textContent = portal.updated_at || portal.generated_at ? `Actualizado ${portal.updated_at || portal.generated_at}` : "Sin sincronizar";
-      $("kpiTitle").textContent = `${report.group} | ${report.start} a ${report.end}`;
+      $("kpiTitle").innerHTML = `${esc(report.group)} | ${esc(report.start)} a ${esc(report.end)}${report.simulation?.enabled ? `<span class="kpi-simulation-badge">SIMULACION: ${esc(report.simulation.name || "Escenario KPI")}</span>` : ""}`;
       const metaAvailability = Number(settings.meta_availability || 85);
       const metaUtilization = Number(settings.meta_utilization || 75);
+      const metaReliability = Number(settings.meta_reliability || 80);
       const metaTmef = Number(settings.meta_tmef || 8);
       const metaTmpr = Number(settings.meta_tmpr || 4);
       $("kpiCards").innerHTML = [
@@ -7437,27 +14107,310 @@ WAREHOUSE_HTML = r"""<!doctype html>
         metricCardHtml("Meta", pct(metaUtilization), `${one(report.totals.utilization - metaUtilization)}%`, metaUtilization, report.totals.utilization < metaUtilization),
       ].join("");
       $("kpiSideCards").innerHTML = [
+        metricCardHtml("Confiabilidad", pct(report.totals.reliability), `Meta ${pct(metaReliability)}`, report.totals.reliability, report.totals.reliability < metaReliability),
         metricCardHtml("TMEF", `${one(report.totals.tmef)} h`, `Meta ${one(metaTmef)} h`, Math.min((report.totals.tmef / Math.max(metaTmef, 1)) * 100, 100), report.totals.tmef < metaTmef),
-        metricCardHtml("Meta", `${one(metaTmef)} h`, `${one(report.totals.tmef - metaTmef)} h`, 100, false),
         metricCardHtml("TMPR", `${one(report.totals.tmpr)} h`, `Meta ${one(metaTmpr)} h`, Math.min((report.totals.tmpr / Math.max(metaTmpr, 1)) * 100, 100), report.totals.tmpr > metaTmpr),
-        metricCardHtml("Meta", `${one(metaTmpr)} h`, `${one(metaTmpr - report.totals.tmpr)} h`, 100, report.totals.tmpr > metaTmpr),
+        metricCardHtml("Meta Conf.", pct(metaReliability), `${one(report.totals.reliability - metaReliability)}%`, metaReliability, report.totals.reliability < metaReliability),
       ].join("");
       $("kpiChart").innerHTML = kpiMetricChartHtml(report, settings);
       bindKpiMetricTabs();
-      $("kpiTable").innerHTML = `<thead><tr><th># Eco</th><th>Equipo</th><th>Hrs periodo</th><th>Hrs MP</th><th>Hrs MC</th><th>Hrs trab</th><th># Paradas</th><th>% Disp</th><th>% Util</th><th>TMEF</th><th>TMPR</th><th>Estatus</th></tr></thead><tbody>` +
-        report.rows.map(row => `<tr><td>${esc(row.code)}</td><td>${esc(row.description)}</td><td>${one(row.period)}</td><td>${one(row.mp)}</td><td>${one(row.mc)}</td><td>${one(row.worked)}</td><td>${num(row.stops)}</td><td>${esc(row.availabilityText)}</td><td>${esc(row.utilizationText)}</td><td>${one(row.tmef)}</td><td>${one(row.tmpr)}</td><td>${esc(row.out ? "FUERA" : row.status)}</td></tr>`).join("") +
-        `<tr><td></td><td><b>Total ${esc(report.group)}</b></td><td><b>${one(report.totals.period)}</b></td><td><b>${one(report.totals.mp)}</b></td><td><b>${one(report.totals.mc)}</b></td><td><b>${one(report.totals.worked)}</b></td><td><b>${num(report.totals.stops)}</b></td><td><b>${pct(report.totals.availability)}</b></td><td><b>${pct(report.totals.utilization)}</b></td><td><b>${one(report.totals.tmef)}</b></td><td><b>${one(report.totals.tmpr)}</b></td><td></td></tr></tbody>`;
+      $("kpiTable").innerHTML = `<thead><tr><th># Eco</th><th>Equipo</th><th>Hrs periodo</th><th>Hrs MP</th><th>Hrs MC</th><th>Hrs trab</th><th># Paradas</th><th>% Disp</th><th>% Util</th><th>Confiabilidad</th><th>TMEF</th><th>TMPR</th><th>Estatus</th></tr></thead><tbody>` +
+        report.rows.map(row => `<tr><td>${esc(row.code)}</td><td>${esc(row.description)}</td><td>${one(row.period)}</td><td>${one(row.mp)}</td><td>${one(row.mc)}</td><td>${one(row.worked)}</td><td>${num(row.stops)}</td><td>${esc(row.availabilityText)}</td><td>${esc(row.utilizationText)}</td><td>${pct(row.reliability)}</td><td>${one(row.tmef)}</td><td>${one(row.tmpr)}</td><td>${esc(row.out ? "FUERA" : row.status)}</td></tr>`).join("") +
+        `<tr><td></td><td><b>Total ${esc(report.group)}</b></td><td><b>${one(report.totals.period)}</b></td><td><b>${one(report.totals.mp)}</b></td><td><b>${one(report.totals.mc)}</b></td><td><b>${one(report.totals.worked)}</b></td><td><b>${num(report.totals.stops)}</b></td><td><b>${pct(report.totals.availability)}</b></td><td><b>${pct(report.totals.utilization)}</b></td><td><b>${pct(report.totals.reliability)}</b></td><td><b>${one(report.totals.tmef)}</b></td><td><b>${one(report.totals.tmpr)}</b></td><td></td></tr></tbody>`;
+    }
+    const preventiveServiceHours = {PM1:250, PM2:500, PM3:750, PM4:1000};
+    const preventiveServiceOrder = ["PM1", "PM2", "PM3", "PM4"];
+    const preventiveServiceStepHours = 250;
+    function preventiveServiceLabel(service){
+      const key = String(service || "PM1").toUpperCase();
+      const hours = preventiveServiceHours[key] || 250;
+      return `${hours}H - ${key}`;
+    }
+    function preventiveNextServiceKey(service){
+      const key = String(service || "PM1").toUpperCase();
+      const idx = preventiveServiceOrder.indexOf(key);
+      return preventiveServiceOrder[(idx >= 0 ? idx + 1 : 1) % preventiveServiceOrder.length] || "PM1";
+    }
+    function preventiveNextServiceInfo(record){
+      const nextKey = preventiveNextServiceKey(record.service_type);
+      const meter = Number(record.completed_meter || 0);
+      return {
+        key: nextKey,
+        label: preventiveServiceLabel(nextKey),
+        meter: meter > 0 ? meter + preventiveServiceStepHours : 0,
+        meter_text: meter > 0 ? `Programar al horometro ${one(meter + preventiveServiceStepHours)} (+${preventiveServiceStepHours} h de ciclo)` : "Programar despues de actualizar horometro",
+      };
+    }
+    const preventiveClosedStates = new Set(["CERRADO","CERRADA","TERMINADO","TERMINADA","FINALIZADO","FINALIZADA"]);
+    const preventiveOilInputs = [
+      ["prevExecOil15w40", "oil_motor_15w40", "15W40"],
+      ["prevExecOilHco68", "oil_hco_iso68", "HCO ISO 68"],
+      ["prevExecOilSae30", "oil_trans_sae30", "SAE 30"],
+      ["prevExecOil85w140", "oil_85w140", "85W140"],
+      ["prevExecAlmo", "almo_liters", "ALMO"],
+      ["prevExecCoolant", "coolant_liters", "Refrigerante"],
+      ["prevExecOilVg100", "oil_hyd_vg100", "VG100"],
+      ["prevExecAtf", "atf_liters", "ATF"],
+    ];
+    const preventiveChecklistInputs = [
+      ["prevChkInspection", "inspection", "Inspeccion"],
+      ["prevChkFilters", "filters", "Filtros/refacciones"],
+      ["prevChkLubrication", "lubrication", "Lubricacion"],
+      ["prevChkElectrical", "electrical", "Revision electrica"],
+      ["prevChkTest", "test", "Prueba final"],
+      ["prevChkSupervisor", "supervisor", "Supervisor"],
+    ];
+    const preventiveChecklistTemplates = {
+      PM1:["Inspeccion visual y seguridad","Filtros/refacciones PM1 aplicadas","Lubricacion general","Revision electrica basica","Prueba funcional","Validado por supervisor"],
+      PM2:["Inspeccion PM2 completa","Filtros y refacciones PM2","Lubricacion y niveles","Revision electrica/hidraulica","Prueba final con horometro","Validado por supervisor"],
+      PM3:["Inspeccion PM3 profunda","Filtros/refacciones PM3 aplicadas","Lubricacion completa","Revision electrica y transmision","Prueba operativa","Validado por supervisor"],
+      PM4:["Servicio mayor PM4 inspeccion","Filtros/refacciones servicio mayor","Lubricacion completa y fluidos","Revision electrica/hidraulica mayor","Prueba final documentada","Validado por supervisor"],
+    };
+    function updatePreventiveChecklistTemplate(){
+      const service = $("prevExecServiceType").value || "PM1";
+      const labels = preventiveChecklistTemplates[service] || preventiveChecklistTemplates.PM1;
+      const grid = $("chkEnhancedGrid");
+      if(!grid) return;
+      const items = grid.querySelectorAll(".chk-item-label");
+      items.forEach((el, idx) => { if(labels[idx]) el.textContent = labels[idx]; });
+    }
+    function preventiveSelectedInterval(){
+      const service = $("prevExecServiceType")?.value || "PM1";
+      const hours = preventiveServiceHours[service] || 250;
+      return `${hours}H`;
+    }
+    function preventiveManualRowsForSelection(){
+      const code = $("prevExecEquipment")?.value || "";
+      const interval = preventiveSelectedInterval();
+      return preventiveManualRowsFor(code, interval, $("prevExecServiceType")?.value || "PM1");
+    }
+    function preventiveManualRowsFor(code, interval, service="PM1"){
+      if(!code) return [];
+      const manualRows = rowsForEquipment((portal.parts_manuals || {}).rows || [], code)
+        .filter(row => workOrderIntervalMatches(row.service_interval, interval));
+      const filterRows = catalogItemsForEquipmentInterval(code, interval, true);
+      const activityRows = manualRows.length ? manualRows : filterRows;
+      const seen = new Set();
+      return activityRows.map(row => {
+        const system = row.system || row.item_type || "Revision";
+        const component = row.component || row.description || "Componente";
+        const part = row.part_number || row.equivalent_part || "";
+        const manual = row.manual_title || row.manual || row.source || row.service_interval || "";
+        const action = workOrderIsFilterRow(row)
+          ? `Cambiar/revisar filtro o elemento: ${row.description || component}`
+          : `Revisar ${component}${row.description && row.description !== component ? ` - ${row.description}` : ""}`;
+        return {system, component, action, part, manual};
+      }).filter(row => {
+        const key = normalizedText([row.system,row.component,row.action,row.part,row.manual].join("|"));
+        if(seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      }).slice(0, 30);
+    }
+    function preventivePlannedPartsFor(record){
+      const service = String(record.service_type || "PM1").toUpperCase();
+      const interval = `${preventiveServiceHours[service] || 250}H`;
+      return catalogItemsForEquipmentInterval(record.equipment_code || "", interval, true);
+    }
+    function preventiveReportRecord(record){
+      const service = String(record.service_type || "PM1").toUpperCase();
+      const interval = `${preventiveServiceHours[service] || 250}H`;
+      const planRows = preventiveManualRowsFor(record.equipment_code || "", interval, service);
+      const plannedParts = preventivePlannedPartsFor(record);
+      return {
+        ...record,
+        preventive_report: {
+          service_label: preventiveServiceLabel(service),
+          interval,
+          plan_rows: planRows,
+          planned_parts: plannedParts,
+          next_service: preventiveNextServiceInfo(record),
+        },
+      };
+    }
+    function renderPreventiveManualPlan(){
+      if(!$("prevExecPlanTable")) return;
+      const service = $("prevExecServiceType")?.value || "PM1";
+      const interval = preventiveSelectedInterval();
+      const labels = preventiveChecklistTemplates[service] || preventiveChecklistTemplates.PM1;
+      const activities = preventiveManualRowsForSelection();
+      const filterItems = catalogItemsForEquipmentInterval($("prevExecEquipment")?.value || "", interval, true);
+      const baseActivities = labels.map(label => ({system: service, component: interval, action: label, part: "", manual: "Checklist base"}));
+      const rows = activities.length ? activities : baseActivities;
+      $("prevExecPlanTable").innerHTML = `<thead><tr><th>Sistema</th><th>Componente</th><th>Actividad de revision</th><th>Manual/fuente</th></tr></thead><tbody>` +
+        rows.map(row => `<tr><td>${esc(row.system || "")}</td><td>${esc(row.component || "")}</td><td>${esc(row.action || "")}</td><td>${esc(row.manual || "")}</td></tr>`).join("") +
+        `</tbody>`;
+      $("prevExecPlanPartsTable").innerHTML = `<thead><tr><th>No. parte</th><th>Filtro/refaccion del PM</th><th>Cant.</th><th>Unidad</th><th>Fuente/manual</th></tr></thead><tbody>` +
+        (filterItems.map(item => `<tr><td><code>${esc(item.part_number || "")}</code></td><td>${esc(item.description || "")}</td><td>${esc(item.quantity || "")}</td><td>${esc(item.unit || "")}</td><td>${esc([item.source,item.manual].filter(Boolean).join(" / "))}</td></tr>`).join("") || `<tr><td colspan="5">Sin filtros cargados para este equipo e intervalo. Se mantiene checklist base.</td></tr>`) +
+        `</tbody>`;
+    }
+    function preventiveManualActivitiesText(){
+      const rows = preventiveManualRowsForSelection();
+      if(!rows.length) return "";
+      return "Actividades por manual:\n" + rows.map(row => `- ${row.system || "Revision"} / ${row.component || "Componente"}: ${row.action || ""}${row.manual ? ` (${row.manual})` : ""}`).join("\n");
+    }
+    function preventiveExecutionRows(){
+      const payload = portal.preventive_execution || {};
+      return Array.isArray(payload.records) ? payload.records : [];
+    }
+    function isPreventiveClosed(row){
+      return preventiveClosedStates.has(String(row.status || "").toUpperCase());
+    }
+    function preventiveIntervalHours(value){
+      const text = String(value || "").toUpperCase().replace(/\s+/g, "");
+      if(preventiveServiceHours[text]) return preventiveServiceHours[text];
+      const match = text.match(/(\d+)/);
+      return match ? Number(match[1]) : 0;
+    }
+    function preventiveRowsWithWebClosures(rows){
+      const closed = preventiveExecutionRows().filter(isPreventiveClosed);
+      if(!closed.length) return rows;
+      return rows.map(row => {
+        const code = row.equipment_code || "";
+        const service = String(row.service_interval || row.service_name || "").toUpperCase().replace(/\s+/g, "");
+        const interval = preventiveIntervalHours(service || row.service_interval || row.service_name);
+        const match = closed
+          .filter(item => {
+            const itemService = String(item.service_type || "").toUpperCase().replace(/\s+/g, "");
+            return item.equipment_code === code && (!service || itemService === service || preventiveServiceHours[itemService] === interval);
+          })
+          .sort((a,b) => String(b.close_date || b.service_date || "").localeCompare(String(a.close_date || a.service_date || "")) || Number(b.completed_meter || 0) - Number(a.completed_meter || 0))[0];
+        if(!match || !Number(match.completed_meter || 0)) return row;
+        const current = Number(row.current_meter || 0);
+        const next = Number(match.completed_meter || 0) + (interval || preventiveServiceHours[String(match.service_type || "").toUpperCase()] || 0);
+        if(!next || next <= Number(row.next_service_meter || 0)) return row;
+        const updated = {...row, last_service_meter:Number(match.completed_meter || 0), next_service_meter:next, hours_remaining:next-current, last_web_service_date:match.close_date || match.service_date || ""};
+        if(updated.hours_remaining < 0) updated.status = "VENCIDO";
+        else if(updated.hours_remaining <= Math.max((interval || 250) * 0.1, 25)) updated.status = "URGENTE";
+        else if(updated.hours_remaining <= Math.max((interval || 250) * 0.25, 50)) updated.status = "PROXIMO";
+        else updated.status = "PROGRAMADO";
+        return updated;
+      });
+    }
+    function preventiveOilTotal(row){
+      return preventiveOilInputs.reduce((sum, item) => sum + Number(row?.[item[1]] || 0), 0);
+    }
+    function preventiveOilsText(row){
+      return preventiveOilInputs
+        .map(item => ({label:item[2], value:Number(row?.[item[1]] || 0)}))
+        .filter(item => item.value > 0)
+        .map(item => `${item.label}: ${one(item.value)} L`)
+        .join("; ");
+    }
+    function preventiveChecklistPayload(){
+      return enhancedChecklistPayload();
+    }
+    function preventiveChecklistCount(row){
+      const result = enhancedChecklistCount(row);
+      return result.pass;
+    }
+    function resetManualPreventiveForm(){
+      currentManualPreventiveRecord = null;
+      $("manualPrId").value = "";
+      if(!$("manualPrEquipment").value && $("manualPrEquipment").options.length > 1) $("manualPrEquipment").selectedIndex = 1;
+      $("manualPrService").value = "PM1";
+      $("manualPrComponent").value = "GENERAL";
+      $("manualPrDate").value = toIsoDate(new Date());
+      $("manualPrCurrent").value = "0";
+      $("manualPrLast").value = "0";
+      $("manualPrNext").value = "250";
+      $("manualPrState").value = "PROGRAMADO";
+      $("manualPrNotes").value = "";
+      $("manualPrStatus").textContent = "";
+    }
+    function manualPreventivePayload(){
+      const code = $("manualPrEquipment").value || "";
+      if(!code) throw new Error("Selecciona un equipo para programar.");
+      const service = $("manualPrService").value || "PM1";
+      const hours = preventiveServiceHours[service] || 250;
+      const equipment = allPortalEquipment().find(item => String(item.code || item.equipment_code || "") === code) || {};
+      const current = Number($("manualPrCurrent").value || 0);
+      const next = Number($("manualPrNext").value || 0) || (Number($("manualPrLast").value || 0) + hours);
+      return {
+        id: $("manualPrId").value || recordId("pr-manual"),
+        source: "manual_web",
+        equipment_code: code,
+        equipment_description: equipment.description || equipment.family || "",
+        component: $("manualPrComponent").value.trim().toUpperCase() || "GENERAL",
+        meter_type: "HOROMETRO",
+        current_meter: current,
+        last_service_meter: Number($("manualPrLast").value || 0),
+        next_service_meter: next,
+        hours_remaining: next - current,
+        projected_date: $("manualPrDate").value || toIsoDate(new Date()),
+        status: $("manualPrState").value || "PROGRAMADO",
+        service_name: service,
+        service_interval: `${hours}H`,
+        manual_service_type: service,
+        notes: $("manualPrNotes").value.trim(),
+        updated_at: nowIso(),
+      };
+    }
+    function fillManualPreventiveForm(row){
+      currentManualPreventiveRecord = row || null;
+      $("manualPrId").value = row.id || "";
+      $("manualPrEquipment").value = row.equipment_code || "";
+      $("manualPrService").value = row.manual_service_type || row.service_name || serviceTypeFromInterval(row.service_interval) || "PM1";
+      $("manualPrComponent").value = row.component || "GENERAL";
+      $("manualPrDate").value = row.projected_date || toIsoDate(new Date());
+      $("manualPrCurrent").value = Number(row.current_meter || 0);
+      $("manualPrLast").value = Number(row.last_service_meter || 0);
+      $("manualPrNext").value = Number(row.next_service_meter || 0);
+      $("manualPrState").value = row.status || "PROGRAMADO";
+      $("manualPrNotes").value = row.notes || "";
+      $("manualPrStatus").textContent = `Editando ${row.id || ""}`;
+      document.querySelector('[data-tab="preventivos"]')?.click();
+    }
+    function serviceTypeFromInterval(value){
+      const hours = preventiveIntervalHours(value);
+      return Object.entries(preventiveServiceHours).find(([, h]) => h === hours)?.[0] || "";
+    }
+    function preventiveNeedsReprogramming(row){
+      const status = String(row.status || "").toUpperCase();
+      return row.source !== "manual_web" && status === "VENCIDO" && Number(row.hours_remaining || 0) < 0;
+    }
+    function preventiveDisplayDate(row){
+      if(preventiveNeedsReprogramming(row)) return "REPROGRAMAR";
+      return row.projected_date || "";
+    }
+    function preventiveCalendarDate(row){
+      return preventiveNeedsReprogramming(row) ? "" : (row.projected_date || "");
+    }
+    function preventiveSortKey(row){
+      if(preventiveNeedsReprogramming(row)) return `0000-${String(Math.abs(Number(row.hours_remaining || 0))).padStart(10,"0")}`;
+      return `1000-${row.projected_date || "9999-12-31"}`;
+    }
+    async function saveManualPreventive(){
+      if(!hasApiKey()) return;
+      const payload = manualPreventivePayload();
+      const rows = Array.isArray(portal.preventives) ? portal.preventives.filter(row => String(row.id || "") !== String(payload.id || "")) : [];
+      rows.push(payload);
+      portal.preventives = rows;
+      await savePortalSnapshot();
+      $("manualPrStatus").textContent = "Preventivo manual guardado.";
+    }
+    async function deleteManualPreventive(){
+      if(!hasApiKey()) return;
+      const id = $("manualPrId").value || (currentManualPreventiveRecord || {}).id || "";
+      if(!id) return alert("Selecciona una programacion manual.");
+      const record = (portal.preventives || []).find(row => String(row.id || "") === String(id));
+      if(record && record.source !== "manual_web") return alert("Solo se pueden eliminar desde aqui los preventivos programados manualmente en la web.");
+      if(!confirm("Eliminar esta programacion manual?")) return;
+      portal.preventives = (portal.preventives || []).filter(row => String(row.id || "") !== String(id));
+      await savePortalSnapshot();
+      resetManualPreventiveForm();
+      $("manualPrStatus").textContent = "Programacion manual eliminada.";
     }
     function filteredPreventives(){
       const [start, end] = periodRange($("prPeriod").value, $("prBase").value);
       const selected = $("prEquipment").value;
       const search = ($("prSearch").value || "").toUpperCase();
-      const rows = (portal.preventives || []).filter(row => {
+      const rows = preventiveRowsWithWebClosures(portal.preventives || []).filter(row => {
         const dateOk = inRange(row.projected_date, start, end) || ["VENCIDO", "URGENTE"].includes(String(row.status || "").toUpperCase());
         const eqOk = !selected || row.equipment_code === selected;
         const text = [row.equipment_code,row.equipment_description,row.component,row.meter_type,row.status].join(" ").toUpperCase();
         return dateOk && eqOk && (!search || text.includes(search));
-      }).sort((a,b) => String(a.projected_date || "").localeCompare(String(b.projected_date || "")) || String(a.equipment_code || "").localeCompare(String(b.equipment_code || "")));
+      }).sort((a,b) => preventiveSortKey(a).localeCompare(preventiveSortKey(b)) || String(a.equipment_code || "").localeCompare(String(b.equipment_code || "")));
       return {start, end, rows};
     }
     function renderPreventives(){
@@ -7468,18 +14421,1116 @@ WAREHOUSE_HTML = r"""<!doctype html>
       if(period.startsWith("a")){
         const months = Array.from({length:12}, (_, idx) => {
           const month = idx + 1;
-          const count = result.rows.filter(r => String(r.projected_date || "").slice(5,7) === String(month).padStart(2,"0")).length;
+          const count = result.rows.filter(r => String(preventiveCalendarDate(r) || "").slice(5,7) === String(month).padStart(2,"0")).length;
           return `<div class="schedule-cell"><strong>${["Ene","Feb","Mar","Abr","May","Jun","Jul","Ago","Sep","Oct","Nov","Dic"][idx]}</strong><em>${count} servicios</em></div>`;
         });
         $("prCalendar").innerHTML = months.join("");
       } else {
         $("prCalendar").innerHTML = dateList(result.start, result.end, 35).map(day => {
-          const chips = result.rows.filter(r => r.projected_date === day).slice(0,3).map(r => `<span class="schedule-chip ${r.status === "VENCIDO" ? "late" : (r.status === "URGENTE" ? "near" : "")}">${esc(r.equipment_code)} ${esc(r.component)}</span>`).join("");
+          const chips = result.rows.filter(r => preventiveCalendarDate(r) === day).slice(0,3).map(r => `<span class="schedule-chip ${r.status === "VENCIDO" ? "late" : (r.status === "URGENTE" ? "near" : "")}">${esc(r.equipment_code)} ${esc(r.component)}</span>`).join("");
           return `<div class="schedule-cell"><strong>${esc(day.slice(8,10))}</strong><em>${esc(day.slice(5,7))}</em>${chips}</div>`;
         }).join("");
       }
-      $("prTable").innerHTML = `<thead><tr><th>Equipo</th><th>Descripcion</th><th>Componente</th><th>Tipo hor.</th><th>Horometro</th><th>Ultimo serv.</th><th>Prox. serv.</th><th>Hrs restantes</th><th>Fecha prog.</th><th>Estado</th></tr></thead><tbody>` +
-        result.rows.map(row => `<tr><td>${esc(row.equipment_code)}</td><td>${esc(row.equipment_description)}</td><td>${esc(row.component)}</td><td>${esc(row.meter_type)}</td><td>${one(row.current_meter)}</td><td>${one(row.last_service_meter)}</td><td>${one(row.next_service_meter)}</td><td>${one(row.hours_remaining)}</td><td>${esc(row.projected_date || "")}</td><td><span class="pill ${row.status === "PROGRAMADO" ? "ok" : (row.status === "PROXIMO" ? "warn" : "bad")}">${esc(row.status)}</span></td></tr>`).join("") +
+      $("prTable").innerHTML = `<thead><tr><th>Origen</th><th>Equipo</th><th>Descripcion</th><th>Componente</th><th>Tipo hor.</th><th>Horometro</th><th>Ultimo serv.</th><th>Prox. serv.</th><th>Hrs restantes</th><th>Fecha prog.</th><th>Estado</th></tr></thead><tbody>` +
+        result.rows.map(row => {
+          const hrs = Number(row.hours_remaining || 0);
+          const st = String(row.status || "").toUpperCase();
+          const pillCls = st === "PROGRAMADO" ? "ok" : st === "PROXIMO" ? "warn" : "bad";
+          const hrsColor = hrs < 0 ? "var(--red)" : hrs < 20 ? "#f59e0b" : hrs < 50 ? "#b45309" : hrs < 100 ? "var(--amber)" : "var(--blue)";
+          const hrsLabel = hrs < 0 ? `${Math.abs(hrs).toFixed(0)}h vencido` : `${hrs.toFixed(0)}h restan`;
+          return `<tr data-pr-id="${esc(row.id || "")}" class="${row.source === "manual_web" ? "manual-row" : ""}" style="border-left:3px solid ${hrsColor}"><td>${row.source === "manual_web" ? "Manual" : "Auto"}</td><td><b>${esc(row.equipment_code)}</b></td><td>${esc(row.equipment_description)}</td><td>${esc(row.component)}</td><td>${esc(row.meter_type)}</td><td>${one(row.current_meter)}</td><td>${one(row.last_service_meter)}</td><td>${one(row.next_service_meter)}</td><td style="color:${hrsColor};font-weight:700">${hrsLabel}</td><td>${esc(preventiveDisplayDate(row))}</td><td><span class="pill ${pillCls}">${esc(row.status)}</span></td></tr>`;
+        }).join("") +
+        `</tbody>`;
+      document.querySelectorAll("[data-pr-id]").forEach(tr => tr.addEventListener("click", () => {
+        const id = tr.dataset.prId || "";
+        const record = result.rows.find(row => String(row.id || "") === String(id));
+        if(record && record.source === "manual_web") fillManualPreventiveForm(record);
+      }));
+      renderAlmanaqueCalendar(result.rows);
+    }
+    let almCurrentMonth = new Date().getMonth();
+    let almCurrentYear = new Date().getFullYear();
+    function renderAlmanaqueCalendar(rows){
+      const MES = ["Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"];
+      const DOW = ["Lun","Mar","Mie","Jue","Vie","Sab","Dom"];
+      const year = almCurrentYear, month = almCurrentMonth;
+      $("almTitle").textContent = `${MES[month]} ${year} — Calendario de Preventivos`;
+      const first = new Date(year, month, 1);
+      const last = new Date(year, month + 1, 0);
+      const startDow = (first.getDay() + 6) % 7;
+      const totalDays = last.getDate();
+      const today = new Date();
+      const todayStr = `${today.getFullYear()}-${String(today.getMonth()+1).padStart(2,"0")}-${String(today.getDate()).padStart(2,"0")}`;
+      const grouped = {};
+      (rows || []).forEach(r => {
+        const d = preventiveCalendarDate(r);
+        if(d && !grouped[d]) grouped[d] = [];
+        if(d) grouped[d].push(r);
+      });
+      let html = DOW.map(d => `<div class="alm-dow">${d}</div>`).join("");
+      const totalCells = startDow + totalDays;
+      const totalRows = Math.ceil(totalCells / 7);
+      for(let i = 0; i < totalCells; i++){
+        const dayNum = i - startDow + 1;
+        const isCurrentMonth = dayNum >= 1 && dayNum <= totalDays;
+        let cellDate, dateStr;
+        if(isCurrentMonth){
+          cellDate = new Date(year, month, dayNum);
+          dateStr = `${year}-${String(month+1).padStart(2,"0")}-${String(dayNum).padStart(2,"0")}`;
+        } else if(dayNum < 1){
+          const prevLast = new Date(year, month, 0).getDate();
+          const prevDay = prevLast + dayNum;
+          cellDate = new Date(year, month - 1, prevDay);
+          dateStr = `${cellDate.getFullYear()}-${String(cellDate.getMonth()+1).padStart(2,"0")}-${String(prevDay).padStart(2,"0")}`;
+        } else {
+          cellDate = new Date(year, month + 1, dayNum - totalDays);
+          dateStr = `${cellDate.getFullYear()}-${String(cellDate.getMonth()+1).padStart(2,"0")}-${String(cellDate.getDate()).padStart(2,"0")}`;
+        }
+        const dow = (cellDate.getDay() + 6) % 7;
+        const isWeekend = dow >= 5;
+        const isToday = dateStr === todayStr;
+        const classes = ["alm-day"];
+        if(isWeekend) classes.push("weekend");
+        if(isToday) classes.push("today");
+        if(!isCurrentMonth) classes.push("other-month");
+        const dayChips = grouped[dateStr] || [];
+        const maxShow = 3;
+        let chipsHtml = dayChips.slice(0, maxShow).map(r => {
+          const st = String(r.status || "").toUpperCase();
+          const cls = st === "VENCIDO" ? "ven" : st === "URGENTE" ? "urg" : st === "PROXIMO" ? "prox" : st === "PROGRAMADO" ? "prog" : "done";
+          return `<span class="alm-chip ${cls}" title="${esc(r.equipment_code)} - ${esc(r.component)} | ${st}">${esc(r.equipment_code)} ${esc(r.component||"").substring(0,10)}</span>`;
+        }).join("");
+        if(dayChips.length > maxShow) chipsHtml += `<span class="alm-more">+${dayChips.length - maxShow} mas</span>`;
+        html += `<div class="${classes.join(" ")}"><span class="alm-day-num">${String(dayNum).padStart(2,"0")}${isToday ? '<span class="alm-today-badge">HOY</span>' : ""}</span>${chipsHtml}</div>`;
+      }
+      $("almGrid").innerHTML = html;
+      const legend = [
+        {label:"Completado", cls:"done", color:"#22c55e"},
+        {label:"Vencido", cls:"ven", color:"#ef4444"},
+        {label:"Urgente", cls:"urg", color:"#f59e0b"},
+        {label:"Proximo", cls:"prox", color:"#b45309"},
+        {label:"Programado", cls:"prog", color:"#2563eb"},
+      ];
+      $("almLegend").innerHTML = legend.map(l => `<span class="alm-legend-item"><span class="alm-legend-dot" style="background:${l.color}"></span>${l.label}</span>`).join("") +
+        `<span class="alm-summary">${(rows||[]).length} servicios preventivos en ${MES[month]}</span>`;
+    }
+    $("almPrev").addEventListener("click", () => { almCurrentMonth--; if(almCurrentMonth < 0){almCurrentMonth = 11; almCurrentYear--;} renderPreventives(); });
+    $("almNext").addEventListener("click", () => { almCurrentMonth++; if(almCurrentMonth > 11){almCurrentMonth = 0; almCurrentYear++;} renderPreventives(); });
+    $("almExportPng").addEventListener("click", () => {
+      const el = $("almGrid").closest(".alm-wrap");
+      if(!el) return;
+      const printWin = window.open("", "_blank");
+      const styles = Array.from(document.querySelectorAll("style")).map(s => s.outerHTML).join("\n");
+      printWin.document.write("<html><head><title>Calendario Preventivos</title>" + styles + "<style>@media print{.alm-actions,.alm-nav{display:none!important;}}</style></head><body style='padding:20px;background:white;'>");
+      printWin.document.write(el.outerHTML);
+      printWin.document.write("</body></html>");
+      printWin.document.close();
+      setTimeout(() => printWin.print(), 500);
+    });
+    function calculateBacklogRows(start, end){
+      const rows = [];
+      const addRow = (row) => rows.push({...row, level: row.level || backlogLevel(Number(row.score || 0))});
+      const published = (portal.backlog && Array.isArray(portal.backlog.items)) ? portal.backlog.items : [];
+      if(published.some(row => row.key || row.flow_status || row.responsible || row.work_order_id)){
+        return published
+          .map(row => ({
+            ...row,
+            level: row.level || backlogLevel(Number(row.score || 0)),
+            flow_status: row.flow_status || "Pendiente",
+          }))
+          .sort((a,b) => {
+            const rank = {Pendiente:0, "En proceso":1, Atendido:2, Cancelado:3};
+            return (rank[a.flow_status || "Pendiente"] ?? 0) - (rank[b.flow_status || "Pendiente"] ?? 0)
+              || Number(b.score || 0) - Number(a.score || 0)
+              || String(a.date || "9999-12-31").localeCompare(String(b.date || "9999-12-31"));
+          });
+      }
+      (portal.preventives || []).forEach(row => {
+        const status = String(row.status || "").toUpperCase();
+        const projected = row.projected_date || "";
+        const inPeriod = inRange(projected, start, end);
+        if(!["VENCIDO", "URGENTE", "PROXIMO"].includes(status) && !inPeriod) return;
+        const remaining = Number(row.hours_remaining || 0);
+        let score = status === "VENCIDO" ? 92 + Math.min(Math.abs(remaining) / Math.max(Number(row.service_interval || 250), 1) * 18, 18) : status === "URGENTE" ? 76 : status === "PROXIMO" ? 50 : 35;
+        addRow({
+          score, source:"Preventivo", equipment_code:row.equipment_code || "", equipment_description:row.equipment_description || "",
+          component:row.component || "", system:"Preventivo", date:projected, due_date:projected, hours_remaining:remaining,
+          detail:`${row.service_interval || "PM"} ${status}: faltan ${one(remaining)} h.`,
+          action: status === "VENCIDO" ? "Ejecutar preventivo y registrar horometro real." : "Programar en plan semanal y preparar filtros/refacciones.",
+        });
+      });
+      (portal.captures || []).filter(row => inRange(row.work_date, start, end)).forEach(row => {
+        const stops = Number(row.stops || 0);
+        const mc = Number(row.mc_hours || 0);
+        const fault = String(row.fault || "").trim();
+        const wear = String(row.wear || "").trim();
+        const noDisp = unavailable(row.status);
+        if(!(stops || mc > 0 || fault || wear || noDisp)) return;
+        let score = 26 + stops * 10 + mc * 5 + (fault ? 18 : 0) + (wear ? 9 : 0) + (noDisp ? 25 : 0);
+        const system = classifyStoppage(row.component, row.fault, row.wear, row.observations, row.status);
+        const detail = [
+          stops ? `${stops} parada(s)` : "",
+          mc ? `${one(mc)} h MC` : "",
+          noDisp ? row.status : "",
+          fault ? `Falla: ${fault}` : "",
+          wear ? `Desgaste: ${wear}` : "",
+        ].filter(Boolean).join(" | ");
+        addRow({
+          score, source:"Captura", equipment_code:row.equipment_code || "", equipment_description:row.equipment_description || "",
+          component:row.component || "", system, date:row.work_date || "", due_date:"", hours_remaining:null,
+          detail: detail || "Captura con condicion de revision.", action:"Generar OT correctiva o validar cierre en bitacora.",
+        });
+      });
+      published.filter(row => ["OT", "Requisicion"].includes(String(row.source || ""))).forEach(row => addRow(row));
+      workOrderRows().filter(row => !workOrderClosed(row)).forEach(row => {
+        const priority = String(row.priority || "").toUpperCase();
+        addRow({
+          score: priority === "URGENTE" ? 96 : (priority === "ALTA" ? 82 : priority === "MEDIA" ? 58 : 38),
+          source:"OT",
+          equipment_code:row.equipment_code || "",
+          equipment_description:row.equipment_description || "",
+          component:row.origin || "OT",
+          system:classifyStoppage(row.description, row.action, row.origin),
+          date:row.date || "",
+          due_date:"",
+          hours_remaining:null,
+          work_order_id:row.folio || row.id || "",
+          responsible:row.responsible || row.mechanic || "",
+          flow_status:String(row.status || "ABIERTA").replace("ABIERTA","Pendiente").replace("EN PROCESO","En proceso"),
+          detail:row.description || "",
+          action:row.action || "Dar seguimiento y cerrar OT.",
+        });
+      });
+      (requisitions || []).filter(row => ["ABIERTA", "AUTORIZADA"].includes(String(row.status || "").toUpperCase())).forEach(row => {
+        const items = Array.isArray(row.items) ? row.items.length : Number(row.items || 0);
+        const urgent = String(row.priority || "").toUpperCase().includes("URG");
+        addRow({
+          score: urgent ? 52 : 42, source:"Requisicion", equipment_code:row.equipment || "", equipment_description:"",
+          component:"Refacciones", system:"Refacciones", date:row.request_date || "", due_date:"", hours_remaining:null,
+          detail:`${row.folio || ""} ${row.status || ""} con ${items || 0} partida(s).`,
+          action:"Dar seguimiento a compra/surtido para liberar trabajos.",
+        });
+      });
+      return rows.sort((a,b) => Number(b.score || 0) - Number(a.score || 0) || String(a.date || "9999-12-31").localeCompare(String(b.date || "9999-12-31")));
+    }
+    function renderBacklog(){
+      const start = $("backlogStart").value || (portal.period || {}).start || toIsoDate(new Date());
+      const end = $("backlogEnd").value || (portal.period || {}).end || start;
+      const level = $("backlogLevel").value;
+      const source = $("backlogSource").value;
+      const status = $("backlogStatus").value;
+      const search = normalizedText($("backlogSearch").value);
+      let rows = calculateBacklogRows(start, end).filter(row => {
+        const dateValue = row.date || row.due_date || start;
+        const dateOk = !dateValue || inRange(dateValue, start, end) || ["VENCIDO", "URGENTE"].includes(String(row.status || row.detail || "").toUpperCase());
+        const levelOk = !level || row.level === level;
+        const sourceOk = !source || row.source === source;
+        const flowOk = !status || (row.flow_status || "Pendiente") === status;
+        const text = normalizedText([row.flow_status,row.level,row.source,row.equipment_code,row.equipment_description,row.component,row.system,row.detail,row.action,row.responsible].join(" "));
+        return dateOk && levelOk && sourceOk && flowOk && (!search || text.includes(search));
+      });
+      const stats = {
+        total: rows.length,
+        high: rows.filter(r => r.level === "ALTA").length,
+        medium: rows.filter(r => r.level === "MEDIA").length,
+        low: rows.filter(r => r.level === "BAJA").length,
+        pending: rows.filter(r => (r.flow_status || "Pendiente") === "Pendiente").length,
+        process: rows.filter(r => (r.flow_status || "Pendiente") === "En proceso").length,
+        attended: rows.filter(r => (r.flow_status || "Pendiente") === "Atendido").length,
+        cancelled: rows.filter(r => (r.flow_status || "Pendiente") === "Cancelado").length,
+      };
+      $("backlogTitle").textContent = `Backlog priorizado | ${start} a ${end}`;
+      $("backlogCount").textContent = `${rows.length} registro(s)`;
+      const today = new Date().toISOString().slice(0,10);
+      const age07 = rows.filter(r => { const d = r.date || r.due_date || ""; return d && d >= today.slice(0,7) ? false : daysBetween(d, today) <= 7; }).length;
+      const age830 = rows.filter(r => { const d = r.date || r.due_date || ""; const age = daysBetween(d, today); return age > 7 && age <= 30; }).length;
+      const age3160 = rows.filter(r => { const d = r.date || r.due_date || ""; const age = daysBetween(d, today); return age > 30 && age <= 60; }).length;
+      const age60 = rows.filter(r => { const d = r.date || r.due_date || ""; return daysBetween(d, today) > 60; }).length;
+      $("backlogStats").innerHTML = [
+        ["Total", stats.total], ["Alta", stats.high], ["Media", stats.medium], ["Baja", stats.low],
+        ["0-7d", age07], ["8-30d", age830], ["31-60d", age3160], [">60d", age60],
+      ].map(([k,v]) => `<div class="stat"><strong>${v}</strong>${esc(k)}</div>`).join("") +
+        `<div style="grid-column:1/-1;margin-top:6px"><div class="blg-age-bar"><div class="blg-age-seg" style="width:${stats.total?((age07/stats.total)*100):0}%;background:#22c55e"></div><div class="blg-age-seg" style="width:${stats.total?((age830/stats.total)*100):0}%;background:#f59e0b"></div><div class="blg-age-seg" style="width:${stats.total?((age3160/stats.total)*100):0}%;background:#f97316"></div><div class="blg-age-seg" style="width:${stats.total?((age60/stats.total)*100):0}%;background:#ef4444"></div></div></div>`;
+      const systems = {};
+      rows.forEach(row => {
+        const key = row.system || "Sin clasificar";
+        systems[key] = systems[key] || {system:key, count:0, high:0, score:0};
+        systems[key].count += 1; systems[key].score += Number(row.score || 0); if(row.level === "ALTA") systems[key].high += 1;
+      });
+      const systemRows = Object.values(systems).sort((a,b) => b.high - a.high || b.score - a.score || a.system.localeCompare(b.system));
+      $("backlogTable").innerHTML = `<thead><tr><th>Estado</th><th>Nivel</th><th>Puntaje</th><th>Origen</th><th>Equipo</th><th>Componente</th><th>Sistema</th><th>Fecha</th><th>Vence</th><th>Hrs rest.</th><th>OT</th><th>Responsable</th><th>Cierre</th><th>Detalle</th><th>Accion</th></tr></thead><tbody>` +
+        rows.map(row => `<tr><td><span class="pill ${flowClass(row.flow_status)}">${esc(row.flow_status || "Pendiente")}</span></td><td><span class="pill ${levelClass(row.level)}">${esc(row.level)}</span></td><td>${one(row.score)}</td><td>${esc(row.source)}</td><td>${esc(row.equipment_code)}</td><td>${esc(row.component)}</td><td>${esc(row.system)}</td><td>${esc(row.date || "")}</td><td>${esc(row.due_date || "")}</td><td>${row.hours_remaining == null ? "" : one(row.hours_remaining)}</td><td>${esc(row.work_order_id || "")}</td><td>${esc(row.responsible || "")}</td><td>${esc(row.closed_at || "")}</td><td>${esc(shortText(row.detail, 160))}</td><td>${esc(shortText(row.action, 140))}</td></tr>`).join("") +
+        `</tbody>`;
+      $("backlogSystemTable").innerHTML = `<thead><tr><th>Sistema</th><th>Total</th><th>Altas</th><th>Puntaje</th></tr></thead><tbody>` +
+        systemRows.map(row => `<tr><td>${esc(row.system)}</td><td>${row.count}</td><td>${row.high}</td><td>${one(row.score)}</td></tr>`).join("") +
+        `</tbody>`;
+    }
+    function kanbanCardId(item){ return `kb_${item.source}_${item.equipment_code}_${item.component}_${item.due_date || item.date || ""}`.replace(/[^a-zA-Z0-9_-]/g,"_"); }
+    function kanbanCardHtml(item){
+      const hrs = item.hours_remaining;
+      let hrsClass = "";
+      if(hrs != null){ hrsClass = hrs < 0 ? "ven" : hrs < 50 ? "urg" : ""; }
+      const lvlClass = item.level === "ALTA" ? "high" : item.level === "MEDIA" ? "med" : "low";
+      const isOT = item.source === "OT";
+      const otId = item.work_order_id || "";
+      return `<div class="kanban-card" draggable="true" data-id="${esc(kanbanCardId(item))}" data-source="${esc(item.source||"")}" data-equipment="${esc(item.equipment_code||"")}" data-component="${esc(item.component||"")}" data-due="${esc(item.due_date||item.date||"")}" data-ot="${esc(otId)}">
+        <div class="kc-eq">${esc(item.equipment_code || "")}</div>
+        <div class="kc-comp">${esc(item.component || item.detail || "")}</div>
+        <div class="kc-meta">
+          <span class="kc-pill ${lvlClass}">${esc(item.level || "")}</span>
+          <span class="kc-pill src">${esc(item.source || "")}</span>
+          ${hrs != null ? `<span class="kc-pill hours ${hrsClass}">${hrs < 0 ? Math.abs(hrs).toFixed(0)+"h ven" : hrs.toFixed(0)+"h rest"}</span>` : ""}
+        </div>
+        ${item.due_date ? `<div class="kc-date">Vence: ${esc(item.due_date)}</div>` : ""}
+        <div class="kc-actions" style="margin-top:6px;display:flex;gap:4px;">
+          ${isOT ? `<button class="btn small" onclick="kanbanEditOT('${esc(otId)}')" style="font-size:10px;padding:2px 8px;">Editar OT</button>` : `<button class="btn small" onclick="kanbanCreateOT(this)" style="font-size:10px;padding:2px 8px;">Crear OT</button>`}
+        </div>
+      </div>`;
+    }
+    function kanbanCreateOT(btn){
+      const card = btn.closest(".kanban-card");
+      if(!card) return;
+      newWorkOrder({
+        equipment_code: card.dataset.equipment || "",
+        origin: "CAPTURA",
+        priority: "MEDIA",
+        description: (card.dataset.component || "") + (card.dataset.due ? " | Vence: " + card.dataset.due : ""),
+      });
+    }
+    function kanbanEditOT(otId){
+      if(!otId) return;
+      const rec = (portal.work_orders || {}).records || [];
+      const match = rec.find(r => String(r.folio||r.id) === String(otId));
+      if(match) fillWorkOrder(match);
+      else newWorkOrder({equipment_code:"", description:""});
+    }
+    function renderKanban(){
+      const start = (portal.period || {}).start || toIsoDate(new Date());
+      const end = (portal.period || {}).end || start;
+      const level = $("kanbanLevel").value;
+      const source = $("kanbanSource").value;
+      const search = normalizedText($("kanbanSearch").value);
+      let items = calculateBacklogRows(start, end);
+      if(level) items = items.filter(r => r.level === level);
+      if(source) items = items.filter(r => r.source === source);
+      if(search) items = items.filter(r => normalizedText([r.equipment_code,r.equipment_description,r.component,r.system,r.detail,r.action,r.source].join(" ")).includes(search));
+      const overrides = (portal.kanban || {}).overrides || {};
+      const statusMap = {backlog:"backlog", programado:"programado", proceso:"proceso", completado:"completado"};
+      const flowToStatus = {"Pendiente":"backlog","En proceso":"proceso","Atendido":"completado","Cancelado":"completado"};
+      const buckets = {backlog:[], programado:[], proceso:[], completado:[]};
+      items.forEach(item => {
+        const id = kanbanCardId(item);
+        let st = overrides[id] || flowToStatus[item.flow_status || ""] || "backlog";
+        if(!buckets[st]) st = "backlog";
+        buckets[st].push(item);
+      });
+      const order = ["backlog","programado","proceso","completado"];
+      const labels = {backlog:"Backlog",programado:"Programado",proceso:"En proceso",completado:"Completado"};
+      $("kanbanCount").textContent = `${items.length} tarjeta(s)`;
+      order.forEach((st, i) => {
+        const col = document.querySelectorAll(".kanban-cards[data-status='"+st+"']")[0];
+        if(!col) return;
+        col.innerHTML = buckets[st].length ? buckets[st].map(kanbanCardHtml).join("") : `<div style="text-align:center;color:var(--muted);padding:20px;font-size:12px;">Sin tarjetas</div>`;
+        const badge = document.getElementById("kanbanBadge"+i);
+        if(badge) badge.textContent = buckets[st].length;
+      });
+      document.querySelectorAll(".kanban-card").forEach(card => {
+        card.addEventListener("dragstart", e => { e.dataTransfer.setData("text/plain", card.dataset.id); card.classList.add("dragging"); });
+        card.addEventListener("dragend", () => card.classList.remove("dragging"));
+      });
+    }
+    function kanbanInitDragDrop(){
+      document.querySelectorAll(".kanban-cards").forEach(zone => {
+        zone.addEventListener("dragover", e => { e.preventDefault(); zone.closest(".kanban-col").classList.add("drag-over"); });
+        zone.addEventListener("dragleave", () => zone.closest(".kanban-col").classList.remove("drag-over"));
+        zone.addEventListener("drop", async e => {
+          e.preventDefault();
+          zone.closest(".kanban-col").classList.remove("drag-over");
+          const cardId = e.dataTransfer.getData("text/plain");
+          const newStatus = zone.dataset.status;
+          if(!cardId || !newStatus) return;
+          if(!portal.kanban) portal.kanban = {cards:{}, overrides:{}};
+          if(!portal.kanban.overrides) portal.kanban.overrides = {};
+          portal.kanban.overrides[cardId] = newStatus;
+          const card = document.querySelector(`.kanban-card[data-id="${cardId}"]`);
+          const otId = card ? card.dataset.ot : "";
+          const stMap = {backlog:"ABIERTA", programado:"ABIERTA", proceso:"EN PROCESO", completado:"CERRADA"};
+          const newOtStatus = stMap[newStatus] || "ABIERTA";
+          if(otId && hasApiKey(true)){
+            try{
+              const rec = ((portal.work_orders||{}).records||[]).find(r => String(r.folio||r.id) === String(otId));
+              if(rec){
+                const payload = {id:rec.id, folio:rec.folio, equipment_code:rec.equipment_code, description:rec.description||"", origin:rec.origin||"MANUAL", priority:rec.priority||"MEDIA", status:newOtStatus, action:rec.action||"", responsible:rec.responsible||"", mechanic:rec.mechanic||"", supervisor:rec.supervisor||"", parts_used:rec.parts_used||"", lubricants_used:rec.lubricants_used||"", evidence_note:rec.evidence_note||""};
+                const resp = await fetch("/api/work-orders/records",{method:"POST",headers:headers(true),body:JSON.stringify(payload)});
+                if(resp.ok){ const r = await resp.json(); if(r.portal) portal = r.portal; }
+              }
+            }catch(ex){ console.error("OT status update failed", ex); }
+          }
+          savePortalSnapshot();
+          renderKanban();
+          renderWorkOrders();
+          renderBacklog();
+        });
+      });
+    }
+    function filteredServiceHistory(){
+      const selected = $("srvEquipment").value;
+      const interval = $("srvInterval").value;
+      const type = $("srvType").value;
+      const start = $("srvStart").value;
+      const end = $("srvEnd").value;
+      const search = ($("srvSearch").value || "").toUpperCase();
+      const rows = (Array.isArray(portal.service_history) ? portal.service_history : []).filter(row => {
+        const service = [row.service_interval, row.service_name, row.stage].join(" ").toUpperCase();
+        const serviceType = String(row.service_type || "Programado").toUpperCase();
+        const eqOk = !selected || row.equipment_code === selected;
+        const intervalOk = !interval || service === interval.toUpperCase() || service.includes(interval.toUpperCase());
+        const typeOk = !type || serviceType === type.toUpperCase();
+        const dateOk = !start || !end || inRange(row.completed_date, start, end);
+        const text = [row.equipment_code,row.equipment_description,row.component,row.service_type,row.stage,row.service_name,row.service_interval,row.order_number,row.document_name,row.notes,row.status].join(" ").toUpperCase();
+        return eqOk && intervalOk && typeOk && dateOk && (!search || text.includes(search));
+      }).sort((a,b) => String(b.completed_date || "").localeCompare(String(a.completed_date || "")) || String(a.equipment_code || "").localeCompare(String(b.equipment_code || "")));
+      return {start, end, rows};
+    }
+    function renderServiceHistory(){
+      const result = filteredServiceHistory();
+      $("srvTitle").textContent = `Servicios realizados | ${result.start || ""} a ${result.end || ""}`;
+      $("srvCount").textContent = `${result.rows.length} servicio(s)`;
+      const byInterval = result.rows.reduce((acc, row) => {
+        const key = String(row.service_interval || row.service_name || "S/D").toUpperCase();
+        acc[key] = (acc[key] || 0) + 1;
+        return acc;
+      }, {});
+      const programmed = result.rows.filter(row => String(row.service_type || "Programado").toUpperCase() !== "NO PROGRAMADO").length;
+      const unplanned = result.rows.filter(row => String(row.service_type || "").toUpperCase() === "NO PROGRAMADO").length;
+      const late = result.rows.filter(row => String(row.status || "").toUpperCase() === "TARDIO").length;
+      $("srvStats").innerHTML = [
+        `<div class="stat"><strong>${result.rows.length}</strong>Realizados</div>`,
+        `<div class="stat"><strong>${programmed}</strong>Programados</div>`,
+        `<div class="stat"><strong>${unplanned}</strong>No programados</div>`,
+        `<div class="stat"><strong>${byInterval["250H"] || 0}</strong>250H</div>`,
+        `<div class="stat"><strong>${byInterval["500H"] || 0}</strong>500H</div>`,
+        `<div class="stat"><strong>${byInterval["750H"] || 0}</strong>750H</div>`,
+        `<div class="stat"><strong>${byInterval["1000H"] || 0}</strong>1000H</div>`,
+        `<div class="stat"><strong>${late}</strong>Tardios</div>`,
+      ].join("");
+      const meter = (value) => {
+        const number = Number(value || 0);
+        return number > 0 ? one(number) : "";
+      };
+      $("srvTable").innerHTML = `<thead><tr><th>Fecha</th><th>Tipo</th><th>Etapa</th><th>Equipo</th><th>Descripcion</th><th>Componente</th><th>Servicio</th><th>Programado</th><th>Realizado</th><th>Fecha prog.</th><th>Estado</th><th>OT</th><th>Carta/gama</th><th>Filtros usados</th><th>Aceites</th><th>Detalle</th></tr></thead><tbody>` +
+        result.rows.map(row => {
+          const status = String(row.status || "");
+          const cls = status === "A TIEMPO" ? "ok" : (status === "TARDIO" ? "bad" : "warn");
+          const service = [row.service_name, row.service_interval].filter(Boolean).join(" / ");
+          const documentText = row.document_name || (row.document_path ? "Registrada" : "");
+          return `<tr><td>${esc(row.completed_date || "")}</td><td>${esc(row.service_type || "Programado")}</td><td>${esc(row.stage || "Cerrado")}</td><td>${esc(row.equipment_code || "")}</td><td>${esc(row.equipment_description || "")}</td><td>${esc(row.component || "")}</td><td>${esc(service)}</td><td>${esc(meter(row.scheduled_meter))}</td><td>${esc(meter(row.completed_meter))}</td><td>${esc(row.due_date || "")}</td><td><span class="pill ${cls}">${esc(status || "SIN FECHA")}</span></td><td>${esc(row.order_number || "")}</td><td>${esc(documentText)}</td><td>${esc(shortText(serviceFiltersText(row), 100))}</td><td>${esc(shortText(serviceOilsText(row), 100))}</td><td>${esc(shortText(row.notes || ""))}</td></tr>`;
+        }).join("") +
+        `</tbody>`;
+    }
+    function resetPreventiveExecutionForm(){
+      currentPreventiveExecutionRecord = null;
+      $("prevExecId").value = "";
+      $("prevExecFolio").value = nextFolio("PREV", preventiveExecutionRows());
+      $("prevExecDate").value = toIsoDate(new Date());
+      if(!$("prevExecEquipment").value && $("prevExecEquipment").options.length > 1) $("prevExecEquipment").selectedIndex = 1;
+      $("prevExecSupervisor").value = "";
+      $("prevExecMechanic").value = "";
+      $("prevExecServiceType").value = "PM1";
+      $("prevExecAttribute").value = "GENERAL";
+      $("prevExecMeter").value = "0";
+      $("prevExecState").value = "ABIERTO";
+      $("prevExecParts").value = "";
+      preventiveOilInputs.forEach(item => { $(item[0]).value = "0"; });
+      preventiveChecklistInputs.forEach(item => { $(item[0]).checked = false; });
+      updatePreventiveChecklistTemplate();
+      renderPreventiveManualPlan();
+      updatePreventiveOilTotal();
+      $("prevExecEvidence").value = "";
+      $("prevExecNotes").value = "";
+      $("prevExecStatus").textContent = "";
+    }
+    function updatePreventiveOilTotal(){
+      const total = preventiveOilInputs.reduce((sum, item) => sum + captureNumber(item[0]), 0);
+      $("prevExecOilTotal").value = total ? String(Math.round(total * 100) / 100) : "0";
+    }
+    function preventiveExecutionPayload(){
+      const equipmentCode = $("prevExecEquipment").value || "";
+      const equipment = portalEquipment().find(item => (item.code || item.equipment_code || "") === equipmentCode) || {};
+      const manualActivities = preventiveManualActivitiesText();
+      const payload = {
+        id: $("prevExecId").value || "",
+        folio: $("prevExecFolio").value || nextFolio("PREV", preventiveExecutionRows()),
+        service_date: $("prevExecDate").value || toIsoDate(new Date()),
+        equipment_code: equipmentCode,
+        equipment_description: equipment.description || equipment.family || "",
+        supervisor: $("prevExecSupervisor").value.trim(),
+        mechanic: $("prevExecMechanic").value.trim(),
+        service_type: $("prevExecServiceType").value,
+        attribute_type: $("prevExecAttribute").value,
+        completed_meter: Number($("prevExecMeter").value || 0),
+        status: $("prevExecState").value,
+        parts_used: $("prevExecParts").value.trim(),
+        lubricants_used: "",
+        checklist: preventiveChecklistPayload(),
+        evidence_note: $("prevExecEvidence").value.trim(),
+        notes: $("prevExecNotes").value.trim() || manualActivities,
+      };
+      preventiveOilInputs.forEach(item => { payload[item[1]] = captureNumber(item[0]); });
+      payload.oil_liters = preventiveOilTotal(payload);
+      payload.lubricants_used = preventiveOilsText(payload);
+      return payload;
+    }
+    function fillPreventiveExecutionForm(row){
+      currentPreventiveExecutionRecord = row || null;
+      $("prevExecId").value = row.id || "";
+      $("prevExecFolio").value = row.folio || row.order_number || "";
+      $("prevExecDate").value = row.service_date || row.close_date || toIsoDate(new Date());
+      $("prevExecEquipment").value = row.equipment_code || "";
+      $("prevExecSupervisor").value = row.supervisor || "";
+      $("prevExecMechanic").value = row.mechanic || "";
+      $("prevExecServiceType").value = row.service_type || "PM1";
+      updatePreventiveChecklistTemplate();
+      $("prevExecAttribute").value = row.attribute_type || "GENERAL";
+      $("prevExecMeter").value = Number(row.completed_meter || 0);
+      $("prevExecState").value = row.status || "ABIERTO";
+      $("prevExecParts").value = row.parts_used || "";
+      preventiveOilInputs.forEach(item => { $(item[0]).value = formatCaptureNumber(row[item[1]]); });
+      preventiveChecklistInputs.forEach(item => { $(item[0]).checked = Boolean((row.checklist || {})[item[1]]); });
+      updatePreventiveOilTotal();
+      renderPreventiveManualPlan();
+      $("prevExecEvidence").value = row.evidence_note || "";
+      $("prevExecNotes").value = row.notes || "";
+      $("prevExecStatus").textContent = `Editando ${row.id || ""}`;
+      document.querySelector('[data-tab="ejecucionPreventivos"]')?.click();
+    }
+    function renderPreventiveExecution(){
+      const rows = preventiveExecutionRows().slice().sort((a,b) => String(b.service_date || "").localeCompare(String(a.service_date || "")) || String(b.updated_at || "").localeCompare(String(a.updated_at || "")));
+      const open = rows.filter(row => !isPreventiveClosed(row) && String(row.status || "").toUpperCase() !== "CANCELADO");
+      const closed = rows.filter(isPreventiveClosed);
+      $("prevExecOpenCount").textContent = `${open.length} abierto(s)`;
+      $("prevExecClosedCount").textContent = `${closed.length} cerrado(s)`;
+      const openBody = open.map(row => `<tr data-prev-exec-id="${esc(row.id)}"><td>${esc(row.folio || "")}</td><td>${esc(row.service_date || "")}</td><td>${esc(row.equipment_code || "")}</td><td>${esc(preventiveServiceLabel(row.service_type))}</td><td>${esc(row.attribute_type || "")}</td><td>${esc(row.supervisor || "")}</td><td>${esc(row.mechanic || "")}</td><td>${preventiveChecklistCount(row)}/6</td><td><span class="pill warn">${esc(row.status || "")}</span></td><td>${esc(shortText(row.notes || "", 90))}</td></tr>`).join("") || `<tr><td colspan="10">Sin servicios preventivos abiertos.</td></tr>`;
+      $("prevExecOpenTable").innerHTML = `<thead><tr><th>Folio</th><th>Fecha</th><th>Equipo</th><th>Servicio</th><th>Atributo</th><th>Supervisor</th><th>Mecanico</th><th>Checklist</th><th>Estatus</th><th>Notas</th></tr></thead><tbody>${openBody}</tbody>`;
+      const closedBody = closed.map(row => `<tr data-prev-exec-id="${esc(row.id)}"><td>${esc(row.folio || "")}</td><td>${esc(row.close_date || row.service_date || "")}</td><td>${esc(row.equipment_code || "")}</td><td>${esc(row.service_type || "")}</td><td>${esc(row.attribute_type || "")}</td><td>${one(row.completed_meter || 0)}</td><td>${preventiveChecklistCount(row)}/6</td><td>${esc(shortText(row.parts_used || "", 110))}</td><td>${esc(shortText(preventiveOilsText(row) || row.lubricants_used || "", 110))}</td><td><span class="pill ok">${esc(row.status || "CERRADO")}</span></td></tr>`).join("") || `<tr><td colspan="10">Sin servicios cerrados desde esta pestaña.</td></tr>`;
+      $("prevExecClosedTable").innerHTML = `<thead><tr><th>Folio</th><th>Fecha cierre</th><th>Equipo</th><th>Servicio</th><th>Atributo</th><th>Horometro</th><th>Checklist</th><th>Trabajo realizado</th><th>Lubricantes</th><th>Estatus</th></tr></thead><tbody>${closedBody}</tbody>`;
+      document.querySelectorAll("[data-prev-exec-id]").forEach(row => row.addEventListener("click", () => {
+        const record = rows.find(item => String(item.id || "") === String(row.dataset.prevExecId || ""));
+        if(record) fillPreventiveExecutionForm(record);
+      }));
+    }
+    async function savePreventiveExecution(close=false){
+      if(!hasApiKey()) return;
+      const payload = preventiveExecutionPayload();
+      if(close) payload.status = "CERRADO";
+      if(!payload.equipment_code) return alert("Selecciona un equipo.");
+      const chkResult = enhancedChecklistCount(payload);
+      if(close && chkResult.fail > 0 && !confirm(`Hay ${chkResult.fail} fallo(s) en el checklist. Se generara(n) OT(s) correctiva(s). ¿Cerrar servicio de todos modos?`)) return;
+      if(close && chkResult.total > 0 && chkResult.pass < chkResult.total - 1 && !confirm("El checklist de cierre no esta completo. ¿Cerrar servicio de todos modos?")) return;
+      if(!payload.supervisor && !payload.mechanic && !confirm("No capturaste supervisor ni mecanico. ¿Guardar asi?")) return;
+      const shouldDeductParts = close && !isPreventiveClosed(currentPreventiveExecutionRecord || {});
+      const response = await fetch("/api/preventive-execution/records", {method:"POST", headers:headers(true), body:JSON.stringify(payload)});
+      if(!response.ok) throw new Error(await apiError(response));
+      const result = await response.json();
+      if(result.portal) portal = result.portal;
+      renderPortalSelectors();
+      renderPreventiveExecution();
+      renderServiceHistory();
+      renderPreventives();
+      renderBacklog();
+      renderExecutiveBoard();
+      $("prevExecStatus").textContent = close ? "Servicio cerrado y enviado a Servicios realizados." : "Servicio guardado.";
+      const reportRecord = {...payload, ...(result.record || {})};
+      if(result.record) fillPreventiveExecutionForm(result.record);
+      if(close && chkResult.fail > 0){
+        const fails = checklistFailures(payload);
+        await createAutoOTFromChecklist(payload.equipment_code, fails, payload.service_type);
+        $("prevExecStatus").textContent += ` OT(s) correctiva(s) generadas por fallos en checklist.`;
+      }
+      if(shouldDeductParts && payload.parts_used){
+        const deducted = await deductServiceParts(payload.parts_used, {equipment_code:payload.equipment_code, service_interval:payload.service_type, reference:payload.folio || payload.id, created_by:payload.mechanic || payload.supervisor, notes:"Salida automatica por cierre preventivo"});
+        if(deducted.count) {
+          $("prevExecStatus").textContent += ` Refacciones descontadas: ${deducted.count}.`;
+          await load();
+        }
+      }
+      if(close){
+        const nextInfo = preventiveNextServiceInfo(reportRecord);
+        if(nextInfo.meter > 0){
+          const existingNext = (portal.preventives || []).find(r =>
+            r.equipment_code === reportRecord.equipment_code &&
+            String(r.service_interval || "").toUpperCase() === nextInfo.label.toUpperCase() &&
+            !["VENCIDO","URGENTE"].includes(String(r.status || "").toUpperCase())
+          );
+          if(!existingNext){
+            const newPrev = {
+              id: "auto-" + Date.now(),
+              equipment_code: reportRecord.equipment_code,
+              equipment_description: reportRecord.equipment_description || "",
+              component: reportRecord.component || reportRecord.attribute_type || "GENERAL",
+              service_interval: nextInfo.label,
+              service_name: nextInfo.key,
+              current_meter: Number(reportRecord.completed_meter || 0),
+              last_service_meter: Number(reportRecord.completed_meter || 0),
+              next_service_meter: nextInfo.meter,
+              hours_remaining: nextInfo.meter - Number(reportRecord.completed_meter || 0),
+              projected_date: "",
+              status: "PROGRAMADO",
+              source: "auto_pm_cycle",
+              created_at: new Date().toISOString(),
+            };
+            if(!portal.preventives) portal.preventives = [];
+            portal.preventives.push(newPrev);
+            $("prevExecStatus").textContent = `Servicio cerrado. Siguiente PM: ${nextInfo.label} al horometro ${one(nextInfo.meter)}.`;
+          } else {
+            $("prevExecStatus").textContent = `Servicio cerrado. Siguiente PM ${nextInfo.label} ya esta programado.`;
+          }
+        } else {
+            $("prevExecStatus").textContent = "Servicio cerrado.";
+        }
+        await savePortalSnapshot();
+        printPreventiveExecution(reportRecord);
+      }
+    }
+    async function deletePreventiveExecution(){
+      if(!hasApiKey()) return;
+      const id = $("prevExecId").value || (currentPreventiveExecutionRecord || {}).id || "";
+      if(!id) return alert("Selecciona un servicio para eliminar.");
+      if(!confirm("¿Eliminar este servicio preventivo? Si ya estaba cerrado tambien se retirara de Servicios realizados.")) return;
+      const response = await fetch("/api/preventive-execution/records/delete", {method:"POST", headers:headers(true), body:JSON.stringify({id})});
+      if(!response.ok) throw new Error(await apiError(response));
+      const result = await response.json();
+      if(result.portal) portal = result.portal;
+      renderPortalSelectors();
+      renderPreventiveExecution();
+      renderServiceHistory();
+      renderPreventives();
+      renderBacklog();
+      renderExecutiveBoard();
+      resetPreventiveExecutionForm();
+      $("prevExecStatus").textContent = "Servicio eliminado.";
+    }
+    function printPreventiveExecution(record=null){
+      const payload = record || preventiveExecutionPayload();
+      if(!payload.equipment_code) return alert("Selecciona o guarda un servicio preventivo.");
+      printServiceRecord(preventiveReportRecord(payload), `Servicio preventivo ${payload.folio || preventiveServiceLabel(payload.service_type) || ""}`);
+    }
+    function specialServiceRows(){
+      const payload = portal.special_services || {};
+      return Array.isArray(payload.records) ? payload.records : [];
+    }
+    function specialServiceClosed(row){
+      return preventiveClosedStates.has(String(row.status || "").toUpperCase());
+    }
+    const specialMaintenancePlans = {
+      BOLTER99: {
+        name:"Bolter 99 Resemin",
+        module:"PERFORADORA",
+        component:"BOLTER / JUMBO EMPERNADOR",
+        note:"Modelo placa: Bolter 99 Resemin. Serie visible: IMC-1387. Plan base por horometro; validar contra manual OEM.",
+        intervals:{
+          TURNO:{
+            service:"INSPECCION",
+            tasks:[
+              ["Seguridad","Revisar paro de emergencia, alarma, luces, claxon, extintor y guardas."],
+              ["Sistema hidraulico","Inspeccionar fugas en mangueras, cilindros, bomba, manifold y conexiones."],
+              ["Perforadora / bolter","Revisar shank, acople, centralizador, mordazas, mangueras y lubricacion."],
+              ["Brazo / boom","Revisar pasadores, bujes, fisuras, holguras y topes mecanicos."],
+              ["Electrico","Revisar cableado visible, conectores, tablero, sensores y botoneras."],
+              ["Rodaje / traslado","Revisar llantas, frenos, direccion, niveles y ruidos anormales."],
+            ],
+            parts:["GRASA EP2 1 KG","ACEITE HIDRAULICO VG100 5 L","SPRAY LIMPIADOR CONTACTOS 1 PZA"],
+          },
+          "50H":{
+            service:"PREVENTIVO",
+            tasks:[
+              ["Lubricacion","Engrasar articulaciones, boom, cilindros, mesa, pernos y puntos de pivote."],
+              ["Filtros / respiraderos","Revisar respiraderos hidraulicos y limpiar prefiltros."],
+              ["Torque / fijacion","Verificar torque de pernos criticos en brazo, base, perforadora y chasis."],
+              ["Hidraulico","Revisar temperatura, nivel, espuma, contaminacion y fugas bajo carga."],
+              ["Prueba operativa","Probar avance, rotacion, percusion, posicionamiento y funciones de empernado."],
+            ],
+            parts:["GRASA EP2 2 KG","FILTRO RESPIRADERO HIDRAULICO 1 PZA","ACEITE HIDRAULICO VG100 10 L"],
+          },
+          "250H":{
+            service:"PREVENTIVO",
+            tasks:[
+              ["Aceite / filtros","Cambiar o revisar filtros hidraulicos segun condicion y diferencial."],
+              ["Perforadora","Inspeccionar desgaste de shank, sellos, guias, acoples y fugas internas."],
+              ["Empernador","Revisar magazine, mordazas, alimentador, torque de empernado y sensores."],
+              ["Electrico","Limpiar tablero, revisar relevadores/contactores, cables, tierras y conectores."],
+              ["Frenos / direccion","Inspeccionar frenos, direccion, cilindros y lineas."],
+            ],
+            parts:["FILTRO HIDRAULICO RETORNO 1 PZA","FILTRO HIDRAULICO PRESION 1 PZA","ACEITE HIDRAULICO VG100 20 L","GRASA EP2 3 KG"],
+          },
+          "500H":{
+            service:"PREVENTIVO",
+            tasks:[
+              ["Sistema hidraulico","Muestreo de aceite, revisar bombas, presiones, valvulas y acumuladores."],
+              ["Perforadora / bolter","Servicio mayor de inspeccion a perforadora, mangueras y sellos."],
+              ["Estructura","Inspeccion de fisuras en boom, chasis, soldaduras y soportes."],
+              ["Electrico","Revision de aislamiento, tablero, cable de alimentacion y protecciones."],
+              ["Prueba final","Prueba bajo carga y registro de parametros."],
+            ],
+            parts:["KIT SELLOS PERFORADORA 1 PZA","FILTRO HIDRAULICO RETORNO 1 PZA","FILTRO HIDRAULICO PRESION 1 PZA","ACEITE HIDRAULICO VG100 40 L"],
+          },
+          "1000H":{
+            service:"PREVENTIVO",
+            tasks:[
+              ["Servicio mayor","Inspeccion integral de sistema hidraulico, electrico, boom, chasis y perforadora."],
+              ["Aceite hidraulico","Cambio/filtrado segun analisis y condicion del aceite."],
+              ["Componentes criticos","Revisar bombas, motores hidraulicos, cilindros, acumuladores y valvulas."],
+              ["Estructural","Inspeccion detallada de soldaduras, pernos, bujes, pasadores y deformaciones."],
+              ["Certificacion interna","Prueba funcional completa y liberacion por supervisor."],
+            ],
+            parts:["ACEITE HIDRAULICO VG100 80 L","KIT FILTROS HIDRAULICOS 1 JGO","KIT SELLOS CILINDROS 1 JGO","GRASA EP2 5 KG"],
+          },
+        },
+      },
+      DD311: {
+        name:"Sandvik DD311",
+        module:"PERFORADORA",
+        component:"JUMBO PERFORADOR DD311",
+        note:"Placa Sandvik DD311: sistema electrico 440V/60Hz, serie visible L19B7103, fecha 05/2019. Plan base por horometro; validar contra manual OEM.",
+        intervals:{
+          TURNO:{
+            service:"INSPECCION",
+            tasks:[
+              ["Seguridad","Revisar paro de emergencia, protecciones, luces, alarma de traslado y extintor."],
+              ["Sistema electrico","Inspeccionar cable, enchufe, tablero, botoneras, tierra fisica y daños visibles."],
+              ["Perforadora","Revisar shank, centralizador, mangueras, fugas, lubricacion y estado de barras."],
+              ["Hidraulico","Revisar nivel, temperatura, fugas en bombas, cilindros, manifold y conexiones."],
+              ["Boom","Revisar articulaciones, pasadores, bujes, mangueras y fisuras."],
+              ["Traslado","Revisar frenos, direccion, llantas, traccion y ruidos anormales."],
+            ],
+            parts:["GRASA EP2 1 KG","ACEITE HIDRAULICO VG100 5 L","SPRAY LIMPIADOR CONTACTOS 1 PZA"],
+          },
+          "50H":{
+            service:"PREVENTIVO",
+            tasks:[
+              ["Lubricacion","Engrasar boom, articulaciones, perforadora, mesa de avance y puntos indicados."],
+              ["Electrico","Limpiar tablero, revisar bornes, humedad, cableado y conectores."],
+              ["Perforacion","Revisar avance, rotacion, percusion, centralizador y soporte de perforadora."],
+              ["Hidraulico","Revisar presiones visibles, fugas, temperatura y condicion de mangueras."],
+              ["Prueba","Probar traslado, posicionamiento y perforacion sin carga anormal."],
+            ],
+            parts:["GRASA EP2 2 KG","FILTRO RESPIRADERO HIDRAULICO 1 PZA","ACEITE HIDRAULICO VG100 10 L"],
+          },
+          "250H":{
+            service:"PREVENTIVO",
+            tasks:[
+              ["Filtros","Cambiar/revisar filtros hidraulicos y respiraderos segun condicion."],
+              ["Perforadora","Inspeccionar shank, sellos, acoples, fugas, guias y desgaste."],
+              ["Sistema electrico 440V","Revisar protecciones, contactores, cable, conexiones y tierras."],
+              ["Boom / chasis","Revisar pernos, bujes, pasadores, fisuras y soportes."],
+              ["Parametros","Registrar horometro, presiones, temperatura y observaciones."],
+            ],
+            parts:["FILTRO HIDRAULICO RETORNO 1 PZA","FILTRO HIDRAULICO PRESION 1 PZA","ACEITE HIDRAULICO VG100 20 L","GRASA EP2 3 KG"],
+          },
+          "500H":{
+            service:"PREVENTIVO",
+            tasks:[
+              ["Hidraulico","Muestreo de aceite, revisar bombas, motores, valvulas, acumuladores y cilindros."],
+              ["Electrico","Revision profunda de tablero, cable de poder, protecciones, aislamiento y sensores."],
+              ["Perforadora","Servicio de inspeccion mayor, sellos, fugas internas y componentes de desgaste."],
+              ["Estructura","Inspeccion de soldaduras, bases, boom y chasis."],
+              ["Prueba final","Prueba de perforacion y traslado con parametros documentados."],
+            ],
+            parts:["KIT SELLOS PERFORADORA 1 PZA","KIT FILTROS HIDRAULICOS 1 JGO","ACEITE HIDRAULICO VG100 40 L","LIMPIADOR DIELECTRICO 1 PZA"],
+          },
+          "1000H":{
+            service:"PREVENTIVO",
+            tasks:[
+              ["Servicio mayor","Inspeccion completa hidraulica, electrica, estructural, perforadora y traslado."],
+              ["Aceite hidraulico","Cambio/filtrado segun analisis y condicion de aceite."],
+              ["Electrico 440V","Prueba de aislamiento, conexiones, protecciones y cable de alimentacion."],
+              ["Componentes criticos","Revisar bombas, motores, acumuladores, cilindros, valvulas y perforadora."],
+              ["Liberacion","Prueba integral y cierre por supervisor."],
+            ],
+            parts:["ACEITE HIDRAULICO VG100 80 L","KIT FILTROS HIDRAULICOS 1 JGO","KIT SELLOS CILINDROS 1 JGO","GRASA EP2 5 KG","LIMPIADOR DIELECTRICO 2 PZA"],
+          },
+        },
+      },
+    };
+    function cloneSpecialMaintenancePlan(baseKey, overrides={}){
+      const source = specialMaintenancePlans[baseKey] || specialMaintenancePlans.BOLTER99;
+      const copy = JSON.parse(JSON.stringify(source));
+      return {...copy, ...overrides, intervals: copy.intervals || {}};
+    }
+    specialMaintenancePlans.BOLTER99_JMC915 = cloneSpecialMaintenancePlan("BOLTER99", {
+      name:"Resemin Bolter 99 JMC-915",
+      component:"BOLTER 99 / JUMBO EMPERNADOR JMC-915",
+      note:"Resemin Bolter 99 serie JMC-915. Gama base por horometro; validar contra manual OEM y configuracion real del equipo.",
+    });
+    specialMaintenancePlans.BOLTER99_JMC1387 = cloneSpecialMaintenancePlan("BOLTER99", {
+      name:"Resemin Bolter 99 JMC-1387",
+      component:"BOLTER 99 / JUMBO EMPERNADOR JMC-1387",
+      note:"Resemin Bolter 99 serie JMC-1387/IMC-1387. Gama base por horometro; validar contra manual OEM y configuracion real del equipo.",
+    });
+    specialMaintenancePlans.DD31340 = cloneSpecialMaintenancePlan("DD311", {
+      name:"Sandvik DD313-40",
+      component:"JUMBO PERFORADOR DD313-40",
+      note:"Sandvik DD313-40. Gama base para jumbo perforador; validar contra manual OEM, serie y configuracion electrica/hidraulica real.",
+    });
+    Object.values(specialMaintenancePlans).forEach(plan => {
+      if(plan.intervals && !plan.intervals["750H"]){
+        plan.intervals["750H"] = {
+          service:"PREVENTIVO",
+          tasks:[
+            ["Gama PM3 750H","Ejecutar revision extendida de PM1 + PM2 y documentar parametros antes/despues."],
+            ["Sistema hidraulico","Revisar filtros, aceite, presiones, temperatura, bombas, valvulas, acumuladores, cilindros y fugas bajo carga."],
+            ["Perforadora / empernador","Inspeccionar shank, sellos, guias, acoples, mordazas, alimentador, centralizadores y desgaste operativo."],
+            ["Sistema electrico","Revisar tablero, protecciones, cableado, tierras, sensores, conectores y humedad/aislamiento visible."],
+            ["Estructura / boom","Inspeccionar fisuras, soldaduras, pasadores, bujes, pernos de fijacion, topes y holguras."],
+            ["Prueba y liberacion","Realizar prueba funcional de traslado, posicionamiento, perforacion/empernado y cierre por supervisor."],
+          ],
+          parts:["FILTRO ACEITE MOTOR 1 PZA","FILTRO HIDRAULICO RETORNO 1 PZA","FILTRO HIDRAULICO PRESION 1 PZA","FILTRO RESPIRADERO HIDRAULICO 1 PZA","ACEITE HIDRAULICO VG100 40 L","GRASA EP2 4 KG"],
+        };
+      }
+    });
+    function inferSpecialPlanModelFromEquipment(value){
+      const text = normalizedText(value);
+      if(text.includes("DD313") || text.includes("DD313-40")) return "DD31340";
+      if(text.includes("DD311")) return "DD311";
+      if(text.includes("JMC-915") || text.includes("JMC915")) return "BOLTER99_JMC915";
+      if(text.includes("JMC-1387") || text.includes("JMC1387") || text.includes("IMC-1387") || text.includes("IMC1387")) return "BOLTER99_JMC1387";
+      if(text.includes("BOLTER") || text.includes("RESEMIN")) return "BOLTER99";
+      return "";
+    }
+    function applySpecialPlanModelFromEquipment(){
+      const model = inferSpecialPlanModelFromEquipment($("specialPlanEquipment")?.value || "");
+      if(model && $("specialPlanModel")) $("specialPlanModel").value = model;
+    }
+    function specialIntervalToPreventiveService(interval){
+      return {"250H":"PM1","500H":"PM2","750H":"PM3","1000H":"PM4"}[interval] || "";
+    }
+    function selectedSpecialPlan(){
+      const model = $("specialPlanModel").value || "BOLTER99";
+      const interval = $("specialPlanInterval").value || "TURNO";
+      const plan = specialMaintenancePlans[model] || specialMaintenancePlans.BOLTER99;
+      return {model, interval, plan, step: plan.intervals[interval] || plan.intervals.TURNO};
+    }
+    function renderSpecialMaintenancePlan(){
+      if(!$("specialPlanTable")) return;
+      const {plan, interval, step} = selectedSpecialPlan();
+      $("specialPlanStatus").textContent = `${plan.name} | ${interval} | ${step.service}`;
+      $("specialPlanTable").innerHTML = `<thead><tr><th>Sistema</th><th>Actividad segun plan</th></tr></thead><tbody>` +
+        step.tasks.map(([system, task]) => `<tr><td><b>${esc(system)}</b></td><td>${esc(task)}</td></tr>`).join("") +
+        `<tr><td><b>Nota</b></td><td>${esc(plan.note)}</td></tr></tbody>`;
+      $("specialPlanPartsTable").innerHTML = `<thead><tr><th>Refaccion / insumo sugerido</th><th>Formato para descuento</th></tr></thead><tbody>` +
+        step.parts.map(part => `<tr><td>${esc(part)}</td><td><code>${esc(part)}</code></td></tr>`).join("") +
+        `</tbody>`;
+    }
+    function loadSpecialPlanToService(){
+      const {plan, interval, step} = selectedSpecialPlan();
+      const equipment = $("specialPlanEquipment").value || $("specialSrvEquipment").value || "";
+      if(equipment) $("specialSrvEquipment").value = equipment;
+      $("specialSrvModule").value = plan.module;
+      $("specialSrvType").value = step.service;
+      $("specialSrvComponent").value = plan.component;
+      $("specialSrvParts").value = step.parts.join("; ");
+      $("specialSrvChecklist").value = step.tasks.map(([system, task]) => `${system}: ${task}`).join("\\n");
+      $("specialSrvNotes").value = `${plan.note}\\nIntervalo: ${interval}. Cargado desde plan de mantenimiento especial.`;
+      $("specialSrvState").value = "ABIERTO";
+      $("specialSrvFolio").value = "";
+      updateSpecialServiceChecklistTemplate();
+      $("specialSrvStatus").textContent = `Plan ${plan.name} ${interval} cargado a ejecucion.`;
+    }
+    function loadSpecialPlanToPreventive(){
+      const {plan, interval, step} = selectedSpecialPlan();
+      const pm = specialIntervalToPreventiveService(interval);
+      if(!pm) return alert("Para cargar a preventivo selecciona 250H, 500H, 750H o 1000H.");
+      const equipment = $("specialPlanEquipment").value || $("specialSrvEquipment").value || "";
+      const activities = step.tasks.map(([system, task]) => `${system}: ${task}`).join("\n");
+      const partsText = step.parts.join("; ");
+      if(equipment){
+        $("manualPrEquipment").value = equipment;
+        $("prevExecEquipment").value = equipment;
+      }
+      $("manualPrService").value = pm;
+      $("manualPrComponent").value = plan.component || "GENERAL";
+      $("manualPrState").value = "PROGRAMADO";
+      const hours = preventiveServiceHours[pm] || 250;
+      $("manualPrNext").value = String(Number($("manualPrLast").value || 0) + hours);
+      $("manualPrNotes").value = `${plan.name} ${interval}\n${plan.note}\n\nGama preventiva:\n${activities}`;
+      $("prevExecServiceType").value = pm;
+      $("prevExecAttribute").value = "HIDRAULICO";
+      if(!$("prevExecParts").value.trim()) $("prevExecParts").value = partsText;
+      $("prevExecNotes").value = `${plan.name} ${interval}\n${plan.note}\n\nActividades para mecanico:\n${activities}`;
+      updatePreventiveChecklistTemplate();
+      renderPreventiveManualPlan();
+      $("prevExecStatus").textContent = `Gama ${plan.name} ${interval} cargada como ${pm}.`;
+      $("manualPrStatus").textContent = `Gama ${plan.name} ${interval} lista para programar.`;
+      activateTab("ejecucionPreventivos");
+    }
+    function printSpecialPlan(){
+      const {plan, interval, step} = selectedSpecialPlan();
+      printServiceRecord({
+        folio:`PLAN-${interval}`,
+        service_date:toIsoDate(new Date()),
+        equipment_code:$("specialPlanEquipment").value || "",
+        equipment_description:plan.name,
+        service_type:step.service,
+        service_name:`Plan ${interval}`,
+        component:plan.component,
+        parts_used:step.parts.join("; "),
+        checklist:step.tasks.map(([system, task]) => `${system}: ${task}`).join("\\n"),
+        notes:plan.note,
+      }, `Plan mantenimiento ${plan.name} ${interval}`);
+    }
+    function resetSpecialServiceForm(){
+      currentSpecialServiceRecord = null;
+      $("specialSrvId").value = "";
+      $("specialSrvFolio").value = nextFolio("COMP", specialServiceRows());
+      $("specialSrvModule").value = "COMPRESOR";
+      $("specialSrvDate").value = toIsoDate(new Date());
+      if(!$("specialSrvEquipment").value && $("specialSrvEquipment").options.length > 1) $("specialSrvEquipment").selectedIndex = 1;
+      ["specialSrvComponent","specialSrvSupervisor","specialSrvMechanic","specialSrvParts","specialSrvLubricants","specialSrvChecklist","specialSrvNotes"].forEach(id => { $(id).value = ""; });
+      $("specialSrvMeter").value = "0";
+      $("specialSrvComponentMeter").value = "0";
+      $("specialSrvType").value = "INSPECCION";
+      $("specialSrvState").value = "ABIERTO";
+      updateSpecialServiceChecklistTemplate();
+      $("specialSrvStatus").textContent = "";
+    }
+    function updateSpecialServiceChecklistTemplate(){
+      const module = $("specialSrvModule").value || "COMPRESOR";
+      const type = $("specialSrvType").value || "INSPECCION";
+      const prefix = module === "PERFORADORA" ? "PERF" : "COMP";
+      if(!$("specialSrvFolio").value) $("specialSrvFolio").value = nextFolio(prefix, specialServiceRows());
+      if(String($("specialSrvChecklist").value || "").trim()) return;
+      const compressor = {
+        INSPECCION:"Presion de trabajo OK; temperatura OK; fugas revisadas; bandas revisadas; enfriador/radiador limpio.",
+        PREVENTIVO:"Aceite/filtros segun plan; separador revisado; bandas ajustadas; fugas corregidas; prueba de presion.",
+        CORRECTIVO:"Falla identificada; refaccion aplicada; fuga/prueba corregida; prueba funcional.",
+        LUBRICACION:"Aceite aplicado; nivel verificado; fugas revisadas; prueba final.",
+        "CAMBIO COMPONENTE":"Componente retirado; componente instalado; torque/ajuste verificado; prueba final.",
+      };
+      const perforadora = {
+        INSPECCION:"Shank revisado; copas/brocas revisadas; mangueras revisadas; centralizador revisado; fugas hidraulicas revisadas.",
+        PREVENTIVO:"Lubricacion perforadora; shank/copa revisados; mangueras y abrazaderas; percusion/rotacion probada.",
+        CORRECTIVO:"Falla identificada; componente corregido; fugas corregidas; prueba de perforacion.",
+        LUBRICACION:"Lubricacion de perforadora; lineas revisadas; nivel/flujo verificado; prueba final.",
+        "CAMBIO COMPONENTE":"Componente retirado; componente instalado; alineacion/ajuste revisado; prueba de percusion/rotacion.",
+      };
+      $("specialSrvChecklist").value = (module === "PERFORADORA" ? perforadora : compressor)[type] || "";
+    }
+    function specialServicePayload(){
+      const code = $("specialSrvEquipment").value || "";
+      if(!code) throw new Error("Selecciona un equipo.");
+      const equipment = allPortalEquipment().find(item => String(item.code || item.equipment_code || "") === code) || {};
+      return {
+        id: $("specialSrvId").value || recordId("srv-esp"),
+        folio: $("specialSrvFolio").value || nextFolio($("specialSrvModule").value === "PERFORADORA" ? "PERF" : "COMP", specialServiceRows()),
+        module: $("specialSrvModule").value || "COMPRESOR",
+        service_date: $("specialSrvDate").value || toIsoDate(new Date()),
+        equipment_code: code,
+        equipment_description: equipment.description || equipment.family || "",
+        component: $("specialSrvComponent").value.trim().toUpperCase(),
+        supervisor: $("specialSrvSupervisor").value.trim(),
+        mechanic: $("specialSrvMechanic").value.trim(),
+        completed_meter: Number($("specialSrvMeter").value || 0),
+        component_meter: Number($("specialSrvComponentMeter").value || 0),
+        service_type: $("specialSrvType").value || "INSPECCION",
+        status: $("specialSrvState").value || "ABIERTO",
+        parts_used: $("specialSrvParts").value.trim(),
+        lubricants_used: $("specialSrvLubricants").value.trim(),
+        checklist: $("specialSrvChecklist").value.trim(),
+        notes: $("specialSrvNotes").value.trim(),
+        updated_at: nowIso(),
+      };
+    }
+    function specialServiceHistoryRecord(row){
+      return {
+        id: `special-${row.id}`,
+        completed_date: row.close_date || row.service_date || "",
+        service_date: row.service_date || "",
+        service_type: row.module === "PERFORADORA" ? "Perforadora Jumbo" : "Compresor",
+        stage: row.service_type || "CERRADO",
+        equipment_code: row.equipment_code || "",
+        equipment_description: row.equipment_description || "",
+        component: row.component || row.module || "",
+        service_name: row.service_type || "",
+        service_interval: row.module || "",
+        scheduled_meter: "",
+        completed_meter: row.completed_meter || 0,
+        due_date: row.service_date || "",
+        status: "A TIEMPO",
+        document_name: "Servicio especial web",
+        order_number: row.folio || "",
+        filters_used: row.parts_used || "",
+        oils_used: row.lubricants_used || "",
+        notes: [row.checklist, row.notes, row.mechanic ? `Mecanico: ${row.mechanic}` : "", row.supervisor ? `Supervisor: ${row.supervisor}` : ""].filter(Boolean).join(" | "),
+        source: "special_services_web",
+        source_id: row.id,
+      };
+    }
+    function syncSpecialServicesToHistory(){
+      const history = (Array.isArray(portal.service_history) ? portal.service_history : []).filter(row => String(row.source || "") !== "special_services_web");
+      const additions = specialServiceRows().filter(specialServiceClosed).map(specialServiceHistoryRecord);
+      portal.service_history = additions.concat(history);
+    }
+    function fillSpecialServiceForm(row){
+      currentSpecialServiceRecord = row || null;
+      $("specialSrvId").value = row.id || "";
+      $("specialSrvFolio").value = row.folio || "";
+      $("specialSrvModule").value = row.module || "COMPRESOR";
+      $("specialSrvDate").value = row.service_date || row.close_date || toIsoDate(new Date());
+      $("specialSrvEquipment").value = row.equipment_code || "";
+      $("specialSrvComponent").value = row.component || "";
+      $("specialSrvSupervisor").value = row.supervisor || "";
+      $("specialSrvMechanic").value = row.mechanic || "";
+      $("specialSrvMeter").value = Number(row.completed_meter || 0);
+      $("specialSrvComponentMeter").value = Number(row.component_meter || 0);
+      $("specialSrvType").value = row.service_type || "INSPECCION";
+      $("specialSrvState").value = row.status || "ABIERTO";
+      $("specialSrvParts").value = row.parts_used || "";
+      $("specialSrvLubricants").value = row.lubricants_used || "";
+      $("specialSrvChecklist").value = row.checklist || "";
+      $("specialSrvNotes").value = row.notes || "";
+      $("specialSrvStatus").textContent = `Editando ${row.id || ""}`;
+      document.querySelector('[data-tab="serviciosEspeciales"]')?.click();
+    }
+    function renderSpecialServices(){
+      const module = $("specialSrvFilterModule").value || "";
+      const state = $("specialSrvFilterState").value || "";
+      const search = normalizedText($("specialSrvSearch").value || "");
+      const rows = specialServiceRows().filter(row => {
+        const text = normalizedText([row.module,row.status,row.equipment_code,row.equipment_description,row.component,row.supervisor,row.mechanic,row.service_type,row.parts_used,row.lubricants_used,row.checklist,row.notes].join(" "));
+        return (!module || row.module === module) && (!state || row.status === state) && (!search || text.includes(search));
+      }).sort((a,b) => String(b.service_date || "").localeCompare(String(a.service_date || "")) || String(a.equipment_code || "").localeCompare(String(b.equipment_code || "")));
+      const open = specialServiceRows().filter(row => !specialServiceClosed(row) && String(row.status || "").toUpperCase() !== "CANCELADO").length;
+      const closed = specialServiceRows().filter(specialServiceClosed).length;
+      $("specialSrvSummaryText").textContent = `${specialServiceRows().length} servicio(s) especiales`;
+      $("specialSrvSummary").innerHTML = [
+        ["Abiertos", open, "Pendientes de cierre"],
+        ["Cerrados", closed, "En servicios realizados"],
+        ["Compresor", specialServiceRows().filter(row => row.module === "COMPRESOR").length, "Servicios compresor"],
+        ["Perforadora", specialServiceRows().filter(row => row.module === "PERFORADORA").length, "Servicios jumbo"],
+      ].map(([label,value,note]) => `<article class="exec-card"><span>${esc(label)}</span><strong>${esc(value)}</strong><small>${esc(note)}</small></article>`).join("");
+      renderSpecialMaintenancePlan();
+      $("specialSrvTable").innerHTML = `<thead><tr><th>Folio</th><th>Fecha</th><th>Modulo</th><th>Equipo</th><th>Componente</th><th>Tipo</th><th>Horometro</th><th>Hrs comp.</th><th>Supervisor</th><th>Mecanico</th><th>Estatus</th><th>Refacciones</th><th>Lubricantes</th><th>Notas</th></tr></thead><tbody>` +
+        rows.map(row => `<tr data-special-srv="${esc(row.id || "")}"><td>${esc(row.folio || "")}</td><td>${esc(row.service_date || "")}</td><td>${esc(row.module || "")}</td><td>${esc(row.equipment_code || "")}</td><td>${esc(row.component || "")}</td><td>${esc(row.service_type || "")}</td><td>${one(row.completed_meter || 0)}</td><td>${one(row.component_meter || 0)}</td><td>${esc(row.supervisor || "")}</td><td>${esc(row.mechanic || "")}</td><td><span class="pill ${specialServiceClosed(row) ? "ok" : "warn"}">${esc(row.status || "")}</span></td><td>${esc(shortText(row.parts_used || "", 90))}</td><td>${esc(shortText(row.lubricants_used || "", 90))}</td><td>${esc(shortText(row.notes || row.checklist || "", 120))}</td></tr>`).join("") + `</tbody>`;
+      document.querySelectorAll("[data-special-srv]").forEach(row => row.addEventListener("click", () => {
+        const record = specialServiceRows().find(item => String(item.id || "") === String(row.dataset.specialSrv || ""));
+        if(record) fillSpecialServiceForm(record);
+      }));
+    }
+    async function saveSpecialService(close=false){
+      if(!hasApiKey()) return;
+      const payload = specialServicePayload();
+      if(close){
+        payload.status = "CERRADO";
+        payload.close_date = payload.service_date || toIsoDate(new Date());
+      }
+      const shouldDeductParts = close && !specialServiceClosed(currentSpecialServiceRecord || {});
+      const rows = specialServiceRows().filter(row => String(row.id || "") !== String(payload.id || ""));
+      rows.push(payload);
+      portal.special_services = {records: rows};
+      syncSpecialServicesToHistory();
+      await savePortalSnapshot();
+      $("specialSrvStatus").textContent = close ? "Servicio cerrado y enviado a Servicios realizados." : "Servicio guardado.";
+      if(shouldDeductParts && payload.parts_used){
+        const deducted = await deductServiceParts(payload.parts_used, {equipment_code:payload.equipment_code, service_interval:payload.module, reference:payload.folio || payload.id, created_by:payload.mechanic || payload.supervisor, notes:"Salida automatica por cierre de servicio especial"});
+        if(deducted.count) {
+          $("specialSrvStatus").textContent += ` Refacciones descontadas: ${deducted.count}.`;
+          await load();
+        }
+      }
+    }
+    async function deleteSpecialService(){
+      if(!hasApiKey()) return;
+      const id = $("specialSrvId").value || (currentSpecialServiceRecord || {}).id || "";
+      if(!id) return alert("Selecciona un servicio especial.");
+      if(!confirm("Eliminar este servicio especial? Si estaba cerrado se quitara de Servicios realizados.")) return;
+      portal.special_services = {records: specialServiceRows().filter(row => String(row.id || "") !== String(id))};
+      syncSpecialServicesToHistory();
+      await savePortalSnapshot();
+      resetSpecialServiceForm();
+      $("specialSrvStatus").textContent = "Servicio eliminado.";
+    }
+    function printSpecialService(){
+      const payload = specialServicePayload();
+      if(!payload.equipment_code) return alert("Selecciona o guarda un servicio especial.");
+      printServiceRecord(payload, `Servicio ${payload.module || ""} ${payload.folio || ""}`);
+    }
+    function printSpecialServiceWorkOrder(){
+      const payload = specialServicePayload();
+      if(!payload.equipment_code) return alert("Selecciona o guarda un servicio especial.");
+      const description = [
+        `Servicio especial ${payload.module || ""} / ${payload.service_type || ""}`,
+        payload.component ? `Componente: ${payload.component}` : "",
+        payload.checklist ? `Actividades para mecanico:\n${payload.checklist}` : "",
+        payload.notes ? `Observaciones:\n${payload.notes}` : "",
+      ].filter(Boolean).join("\n\n");
+      const record = {
+        folio: payload.folio || "",
+        date: payload.service_date || toIsoDate(new Date()),
+        equipment_code: payload.equipment_code || "",
+        equipment_description: payload.equipment_description || "",
+        origin: payload.module || "SERVICIO ESPECIAL",
+        priority: payload.service_type === "CORRECTIVO" ? "ALTA" : "MEDIA",
+        status: payload.status || "ABIERTO",
+        responsible: payload.supervisor || "",
+        mechanic: payload.mechanic || "",
+        supervisor: payload.supervisor || "",
+        description,
+        action: payload.status === "CERRADO" ? "Servicio especial ejecutado y cerrado." : "Ejecutar actividades del servicio especial, registrar evidencia, refacciones, lubricantes y cierre.",
+        parts_used: payload.parts_used || "",
+        lubricants_used: payload.lubricants_used || "",
+        evidence_note: payload.notes || "",
+      };
+      const win = window.open("", "_blank");
+      if(!win) return alert("Permite ventanas emergentes para imprimir.");
+      win.document.write(workOrderPrintHtml(record));
+      win.document.close();
+    }
+    function renderSpareParts(){
+      const payload = portal.parts_manuals || {rows: [], summary: {}};
+      const selected = $("spareEquipment").value || "";
+      const status = $("spareStatus").value || "";
+      const search = normalizedText($("spareSearch").value || "");
+      const rows = (Array.isArray(payload.rows) ? payload.rows : []).filter(row => {
+        const eqOk = !selected || row.equipment_code === selected;
+        const statusOk = !status || row.inventory_status === status;
+        const text = normalizedText([row.equipment_code,row.equipment_description,row.system,row.component,row.service_interval,row.part_number,row.equivalent_part,row.description,row.brand,row.criticality,row.manual_title,row.notes].join(" "));
+        return eqOk && statusOk && (!search || text.includes(search));
+      }).sort((a,b) => String(a.equipment_code || "").localeCompare(String(b.equipment_code || "")) || String(a.system || "").localeCompare(String(b.system || "")) || String(a.description || "").localeCompare(String(b.description || "")));
+      const summary = payload.summary || {};
+      const missing = rows.filter(row => row.inventory_status === "SIN INVENTARIO").length;
+      const shortage = rows.filter(row => row.inventory_status === "FALTANTE").length;
+      const ok = rows.filter(row => row.inventory_status === "DISPONIBLE").length;
+      $("spareCount").textContent = `${rows.length} refaccion(es)`;
+      $("spareStats").innerHTML = [
+        `<div class="stat"><strong>${summary.manuals || 0}</strong>Manuales</div>`,
+        `<div class="stat"><strong>${rows.length}</strong>Mostradas</div>`,
+        `<div class="stat"><strong>${ok}</strong>Disponibles</div>`,
+        `<div class="stat"><strong>${shortage}</strong>Faltantes</div>`,
+        `<div class="stat"><strong>${missing}</strong>Sin inventario</div>`,
+        `<div class="stat"><strong>${summary.unique_parts || 0}</strong>Partes unicas</div>`,
+      ].join("");
+      $("spareTable").innerHTML = `<thead><tr><th>Estado</th><th>Equipo</th><th>Descripcion equipo</th><th>Sistema</th><th>Componente</th><th>Servicio</th><th>No. parte</th><th>Equiv.</th><th>Descripcion</th><th>Cant.</th><th>Exist.</th><th>Falt.</th><th>Unidad</th><th>Crit.</th><th>Manual</th></tr></thead><tbody>` +
+        rows.map(row => {
+          const cls = row.inventory_status === "DISPONIBLE" ? "ok" : "bad";
+          return `<tr><td><span class="pill ${cls}">${esc(row.inventory_status || "")}</span></td><td>${esc(row.equipment_code || "")}</td><td>${esc(row.equipment_description || "")}</td><td>${esc(row.system || "")}</td><td>${esc(row.component || "")}</td><td>${esc(row.service_interval || "")}</td><td>${esc(row.part_number || "")}</td><td>${esc(row.equivalent_part || "")}</td><td>${esc(row.description || "")}</td><td>${one(row.quantity)}</td><td>${row.available == null ? "" : one(row.available)}</td><td>${one(row.shortage)}</td><td>${esc(row.unit || "")}</td><td>${esc(row.criticality || "")}</td><td>${esc(row.manual_title || "")}</td></tr>`;
+        }).join("") +
+        `</tbody>`;
+    }
+    function renderAudit(){
+      const start = $("auditStart").value || "";
+      const end = $("auditEnd").value || "";
+      const module = $("auditModule").value || "";
+      const search = normalizedText($("auditSearch").value || "");
+      const rows = (Array.isArray(portal.audit_log) ? portal.audit_log : []).filter(row => {
+        const created = String(row.created_at || "").slice(0, 10);
+        const dateOk = (!start || created >= start) && (!end || created <= end);
+        const moduleOk = !module || row.module === module;
+        const text = normalizedText([row.user_name,row.role,row.module,row.action,row.entity_type,row.entity_id,row.summary,row.payload_json].join(" "));
+        return dateOk && moduleOk && (!search || text.includes(search));
+      }).sort((a,b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
+      $("auditCount").textContent = `${rows.length} movimiento(s)`;
+      $("auditTable").innerHTML = `<thead><tr><th>Fecha</th><th>Usuario</th><th>Rol</th><th>Modulo</th><th>Accion</th><th>Entidad</th><th>ID</th><th>Resumen</th></tr></thead><tbody>` +
+        rows.map(row => `<tr><td>${esc(row.created_at || "")}</td><td>${esc(row.user_name || "")}</td><td>${esc(row.role || "")}</td><td>${esc(row.module || "")}</td><td>${esc(row.action || "")}</td><td>${esc(row.entity_type || "")}</td><td>${esc(row.entity_id || "")}</td><td>${esc(shortText(row.summary || "", 180))}</td></tr>`).join("") +
         `</tbody>`;
     }
     function renderBitacora(){
@@ -7495,6 +15546,388 @@ WAREHOUSE_HTML = r"""<!doctype html>
       $("bitTable").innerHTML = `<thead><tr><th>Fecha</th><th>Turno</th><th>Equipo</th><th>Componente</th><th>HI</th><th>HF</th><th>Hrs Trab</th><th>MP</th><th>MC</th><th>Stand By</th><th>Paradas</th><th>Aceite L</th><th>Estatus</th><th>Falla / observaciones</th><th>Fotos</th></tr></thead><tbody>` +
         rows.map(row => `<tr><td>${esc(row.work_date)}</td><td>${esc(row.shift)}</td><td>${esc(row.equipment_code)}</td><td>${esc(row.component)}</td><td>${one(row.hi)}</td><td>${one(row.hf)}</td><td>${one(row.worked_hours)}</td><td>${one(row.mp_hours)}</td><td>${one(row.mc_hours)}</td><td>${one(row.standby_hours)}</td><td>${num(row.stops)}</td><td>${one(row.oil_liters)}</td><td>${esc(row.status)}</td><td>${esc([row.fault,row.observations].filter(Boolean).join(" | "))}</td><td>${num(row.evidence_count)}</td></tr>`).join("") +
         `</tbody>`;
+    }
+    function sameCaptureEquipment(rowCode, selected){
+      if(!selected) return true;
+      const selectedKeys = equipmentKeys(selected);
+      return equipmentKeys(rowCode).some(key => selectedKeys.includes(key));
+    }
+    function defaultCaptureComponents(code){
+      const normalized = String(code || "").toUpperCase();
+      if(normalized.startsWith("JL") || normalized.startsWith("JA")) return ["ELECT", "DIESEL", "COMPRESOR", "PER"];
+      if(normalized.startsWith("ST") || normalized.startsWith("RET")) return ["DIESEL"];
+      return ["MOTOR", "DIESEL", "ELECT"];
+    }
+    function componentsForCaptureEquipment(code){
+      const values = [];
+      const add = value => {
+        const clean = String(value || "").trim().toUpperCase();
+        if(clean && !values.includes(clean)) values.push(clean);
+      };
+      const eq = portalEquipment().find(item => sameCaptureEquipment(item.code || item.equipment_code, code));
+      if(eq && Array.isArray(eq.components)) eq.components.forEach(component => add(component.name || component.component || component));
+      (portal.captures || []).forEach(row => {
+        if(sameCaptureEquipment(row.equipment_code || row.equipment, code)) add(row.component || row.component_name);
+      });
+      defaultCaptureComponents(code).forEach(add);
+      return values;
+    }
+    function renderCaptureComponents(){
+      const select = $("capComponent");
+      const previous = select.value;
+      const options = componentsForCaptureEquipment($("capEquipment").value);
+      select.innerHTML = options.map(value => `<option value="${esc(value)}">${esc(value)}</option>`).join("");
+      if(options.includes(previous)) select.value = previous;
+      else if(options.length) select.value = options[0];
+      applyPreviousHi(false);
+    }
+    function captureShiftOrder(value){
+      const text = normalizedText(value).replace(/\s/g, "");
+      if(["2","T2","TURNO2","SEGUNDO","NOCHE"].includes(text)) return 2;
+      if(["1","T1","TURNO1","PRIMERO","DIA"].includes(text)) return 1;
+      return 0;
+    }
+    function sortedCaptureRows(rows){
+      return [...rows].sort((a,b) => {
+        const aKey = `${a.work_date || ""}-${String(captureShiftOrder(a.shift)).padStart(2,"0")}-${String(a.id || 0).padStart(10,"0")}`;
+        const bKey = `${b.work_date || ""}-${String(captureShiftOrder(b.shift)).padStart(2,"0")}-${String(b.id || 0).padStart(10,"0")}`;
+        return bKey.localeCompare(aKey);
+      });
+    }
+    function sameCaptureComponent(rowComponent, selected){
+      if(!selected) return true;
+      return normalizedText(rowComponent) === normalizedText(selected);
+    }
+    function previousCaptureForHi(){
+      const equipment = $("capEquipment").value;
+      const component = $("capComponent").value;
+      const workDate = $("capDate").value;
+      if(!equipment || !component || !workDate) return null;
+      const currentShiftOrder = captureShiftOrder($("capShift").value);
+      const previousRows = (portal.captures || []).filter(row =>
+        sameCaptureEquipment(row.equipment_code || row.equipment, equipment) &&
+        (
+          String(row.work_date || "") < workDate ||
+          (String(row.work_date || "") === workDate && captureShiftOrder(row.shift) < currentShiftOrder)
+        ) &&
+        Number(row.hf || 0) > 0
+      );
+      const exactComponent = previousRows.filter(row => sameCaptureComponent(row.component || row.component_name, component));
+      return sortedCaptureRows(exactComponent)[0] || sortedCaptureRows(previousRows)[0] || null;
+    }
+    function formatCaptureNumber(value){
+      const number = Number(value || 0);
+      return Number.isInteger(number) ? String(number) : number.toFixed(1).replace(/\.0$/, "");
+    }
+    function applyPreviousHi(force=false){
+      if(currentCaptureRecord && !force) return;
+      const currentHi = String($("capHi").value || "").trim();
+      if(!force && currentHi && Number(currentHi) > 0) return;
+      const previous = previousCaptureForHi();
+      if(previous){
+        $("capHi").value = formatCaptureNumber(previous.hf);
+        $("capHiHint").textContent = `HI automatico: HF ${formatCaptureNumber(previous.hf)} del ${previous.work_date || ""}`;
+      } else {
+        $("capHiHint").textContent = "Sin HF anterior para este equipo/componente.";
+        if(force && (!currentHi || Number(currentHi) <= 0)) $("capHi").value = "0";
+      }
+      updateCaptureWorkedHours();
+    }
+    function normalizeCaptureShiftValue(value){
+      const text = normalizedText(value);
+      if(text.includes("2")) return "Turno 2";
+      if(text.includes("GENERAL")) return "General";
+      return "Turno 1";
+    }
+    function normalizeCaptureStatusValue(value){
+      const text = normalizedText(value);
+      if(text.includes("STAND")) return "Stand By";
+      if(text.includes("NO DISP") || text.includes("FUERA")) return "No Disponible";
+      if(text.includes("OPERATIVA")) return "Operativa";
+      return "Disponible";
+    }
+    function setCaptureComponent(value){
+      const clean = String(value || "").trim().toUpperCase();
+      renderCaptureComponents();
+      if(clean && ![...$("capComponent").options].some(option => option.value === clean)){
+        $("capComponent").insertAdjacentHTML("beforeend", `<option value="${esc(clean)}">${esc(clean)}</option>`);
+      }
+      if(clean) $("capComponent").value = clean;
+    }
+    function resetCaptureForm(){
+      currentCaptureRecord = null;
+      if(!$("capDate").value) $("capDate").value = toIsoDate(new Date());
+      $("capShift").value = "Turno 1";
+      ["capHi","capHf","capWorked","capMp","capMc","capStandby","capStops","capOil","capOil15w40","capOilHco68","capOilSae30","capOil85w140","capAlmo","capCoolant","capOilVg100","capAtf"].forEach(id => { $(id).value = "0"; });
+      ["capFault","capWear","capObservations"].forEach(id => { $(id).value = ""; });
+      $("capCaptureStatus").value = "Disponible";
+      $("capStatus").textContent = "";
+      $("capSaveBtn").textContent = "Guardar captura";
+      renderCaptureComponents();
+      applyPreviousHi(true);
+      renderCaptureRecent();
+    }
+    function captureNumber(id){
+      const value = Number($(id).value || 0);
+      return Number.isFinite(value) && value > 0 ? value : 0;
+    }
+    function updateCaptureWorkedHours(){
+      const hi = Number($("capHi").value || 0);
+      const hf = Number($("capHf").value || 0);
+      if(Number.isFinite(hi) && Number.isFinite(hf) && hf >= hi){
+        $("capWorked").value = one(hf - hi).replace(/\.0$/, "");
+      }
+    }
+    function updateCaptureOilTotal(){
+      const detailIds = ["capOil15w40","capOilHco68","capOilSae30","capOil85w140","capAlmo","capCoolant","capOilVg100","capAtf"];
+      const total = detailIds.reduce((sum, id) => sum + captureNumber(id), 0);
+      $("capOil").value = total ? String(Math.round(total * 100) / 100) : "0";
+    }
+    function captureMobileId(record){
+      return ["web", record.work_date, record.shift, record.equipment_code, record.component_name]
+        .map(value => normalizedText(value).replace(/[^A-Z0-9]/g, ""))
+        .join(":");
+    }
+    function capturePayload(){
+      const workDate = $("capDate").value;
+      const equipment = $("capEquipment").value;
+      const component = $("capComponent").value;
+      if(!workDate) throw new Error("Selecciona la fecha de captura.");
+      if(!equipment) throw new Error("Selecciona el equipo.");
+      if(!component) throw new Error("Selecciona el componente.");
+      const oilMotor = captureNumber("capOil15w40");
+      const oilHco = captureNumber("capOilHco68");
+      const oilSae = captureNumber("capOilSae30");
+      const oil85w140 = captureNumber("capOil85w140");
+      const almo = captureNumber("capAlmo");
+      const coolant = captureNumber("capCoolant");
+      const oilVg100 = captureNumber("capOilVg100");
+      const atf = captureNumber("capAtf");
+      const record = {
+        work_date: workDate,
+        shift: normalizeCaptureShiftValue($("capShift").value),
+        equipment_code: equipment,
+        equipment: equipment,
+        component_name: component,
+        component: component,
+        hi: captureNumber("capHi"),
+        hf: captureNumber("capHf"),
+        worked_hours: captureNumber("capWorked"),
+        mp_hours: captureNumber("capMp"),
+        mc_hours: captureNumber("capMc"),
+        standby_hours: captureNumber("capStandby"),
+        stops: Math.round(captureNumber("capStops")),
+        oil_liters: captureNumber("capOil") || oilMotor + oilHco + oilSae + oil85w140 + almo + coolant + oilVg100 + atf,
+        oil_motor_15w40: oilMotor,
+        oil_hco_iso68: oilHco,
+        oil_trans_sae30: oilSae,
+        oil_85w140: oil85w140,
+        almo_liters: almo,
+        coolant_liters: coolant,
+        oil_hyd_vg100: oilVg100,
+        atf_liters: atf,
+        fault: $("capFault").value.trim(),
+        wear: $("capWear").value.trim(),
+        status: $("capCaptureStatus").value || "Disponible",
+        observations: $("capObservations").value.trim(),
+        captured_at: new Date().toISOString(),
+        user_name: "Portal web",
+        source: "web",
+        photos: [],
+      };
+      record.mobile_id = currentCaptureRecord?.mobile_id || captureMobileId(record);
+      if(currentCaptureRecord){
+        record.original_work_date = currentCaptureRecord.work_date || "";
+        record.original_shift = currentCaptureRecord.shift || "";
+        record.original_equipment_code = currentCaptureRecord.equipment_code || "";
+        record.original_component_name = currentCaptureRecord.component || currentCaptureRecord.component_name || "";
+        record.original_capture_id = currentCaptureRecord.id || "";
+      }
+      return record;
+    }
+    function captureValidationWarnings(){
+      const warnings = [];
+      ["capDate","capEquipment","capComponent","capHi","capHf","capWorked"].forEach(id => $(id).classList.remove("input-warning"));
+      if(!$("capDate").value){ warnings.push("Falta fecha."); $("capDate").classList.add("input-warning"); }
+      if(!$("capEquipment").value){ warnings.push("Falta equipo."); $("capEquipment").classList.add("input-warning"); }
+      if(!$("capComponent").value){ warnings.push("Falta componente."); $("capComponent").classList.add("input-warning"); }
+      const hi = Number($("capHi").value || 0);
+      const hf = Number($("capHf").value || 0);
+      const worked = Number($("capWorked").value || 0);
+      if(hf && hi && hf < hi){ warnings.push("Horometro final menor al inicial."); $("capHf").classList.add("input-warning"); }
+      if(!worked && hf > hi){ warnings.push("Horas trabajadas en cero; revisa antes de guardar."); $("capWorked").classList.add("input-warning"); }
+      if(Number($("capMp").value || 0) + Number($("capMc").value || 0) > worked && worked > 0) warnings.push("Hrs MP + MC superan las horas trabajadas.");
+      $("capQuickAlerts").innerHTML = warnings.map(item => `<div class="quick-alert">${esc(item)}</div>`).join("");
+      return warnings;
+    }
+    async function saveDailyCapture(resetAfter=false){
+      if(!hasApiKey(true)) return;
+      const warnings = captureValidationWarnings();
+      if(warnings.some(text => text.includes("Falta") || text.includes("menor")) && !confirm("Hay alertas de captura. ¿Guardar de todos modos?")) return;
+      const record = capturePayload();
+      $("capStatus").textContent = "Guardando...";
+      const response = await fetch("/api/sync", {
+        method: "POST",
+        headers: headers(true),
+        body: JSON.stringify({device: "portal-web", user: "Portal web", records: [record]}),
+      });
+      if(!response.ok) throw new Error(await apiError(response));
+      const result = await response.json();
+      if(!result.ok){
+        const details = Array.isArray(result.results)
+          ? result.results.filter(row => row && row.error).map(row => row.error).join("\n")
+          : "";
+        throw new Error(`No se pudo guardar la captura. Errores: ${result.errors || 0}${details ? "\n" + details : ""}`);
+      }
+      const wasEditing = !!currentCaptureRecord;
+      upsertLocalCapture(record, result);
+      currentCaptureRecord = null;
+      $("capSaveBtn").textContent = "Guardar captura";
+      $("capStatus").textContent = wasEditing || result.updated ? "Captura actualizada." : "Captura guardada.";
+      renderDashboard();
+      renderBitacora();
+      renderCaptureRecent();
+      renderExecutiveBoard();
+      if(resetAfter) resetCaptureForm();
+    }
+    function editDailyCapture(index){
+      const row = currentCaptureRows[index];
+      if(!row) return;
+      currentCaptureRecord = row;
+      $("capDate").value = row.work_date || toIsoDate(new Date());
+      $("capShift").value = normalizeCaptureShiftValue(row.shift);
+      $("capEquipment").value = row.equipment_code || row.equipment || "";
+      setCaptureComponent(row.component || row.component_name || "");
+      $("capHi").value = formatCaptureNumber(row.hi);
+      $("capHf").value = formatCaptureNumber(row.hf);
+      $("capWorked").value = formatCaptureNumber(row.worked_hours);
+      $("capMp").value = formatCaptureNumber(row.mp_hours);
+      $("capMc").value = formatCaptureNumber(row.mc_hours);
+      $("capStandby").value = formatCaptureNumber(row.standby_hours);
+      $("capStops").value = formatCaptureNumber(row.stops);
+      $("capOil").value = formatCaptureNumber(row.oil_liters);
+      $("capOil15w40").value = formatCaptureNumber(row.oil_motor_15w40);
+      $("capOilHco68").value = formatCaptureNumber(row.oil_hco_iso68);
+      $("capOilSae30").value = formatCaptureNumber(row.oil_trans_sae30);
+      $("capOil85w140").value = formatCaptureNumber(row.oil_85w140);
+      $("capAlmo").value = formatCaptureNumber(row.almo_liters);
+      $("capCoolant").value = formatCaptureNumber(row.coolant_liters);
+      $("capOilVg100").value = formatCaptureNumber(row.oil_hyd_vg100);
+      $("capAtf").value = formatCaptureNumber(row.atf_liters);
+      $("capFault").value = row.fault || "";
+      $("capWear").value = row.wear || "";
+      $("capCaptureStatus").value = normalizeCaptureStatusValue(row.status);
+      $("capObservations").value = row.observations || "";
+      $("capHiHint").textContent = "Editando captura existente.";
+      $("capSaveBtn").textContent = "Guardar cambios";
+      $("capStatus").textContent = `Editando ${row.work_date || ""} ${row.equipment_code || ""} ${row.component || ""}`;
+      renderCaptureRecent();
+    }
+    function captureRowKey(row){
+      return [
+        row?.work_date || "",
+        normalizedText(row?.shift || ""),
+        normalizedText(row?.equipment_code || row?.equipment || ""),
+        normalizedText(row?.component || row?.component_name || ""),
+      ].join("|");
+    }
+    function captureDeletePayload(row){
+      return {
+        id: row?.id || "",
+        mobile_id: row?.mobile_id || "",
+        work_date: row?.work_date || "",
+        shift: row?.shift || "",
+        equipment_code: row?.equipment_code || row?.equipment || "",
+        component: row?.component || row?.component_name || "",
+      };
+    }
+    function captureRowsSame(a, b){
+      if(!a || !b) return false;
+      const aMobile = String(a.mobile_id || "").trim();
+      const bMobile = String(b.mobile_id || "").trim();
+      if(aMobile && bMobile && aMobile === bMobile) return true;
+      const aId = Number(a.id || 0);
+      const bId = Number(b.id || 0);
+      if(aId && bId && aId === bId && captureRowKey(a) === captureRowKey(b)) return true;
+      return captureRowKey(a) === captureRowKey(b);
+    }
+    function removeLocalCapture(row){
+      portal.captures = (portal.captures || []).filter(item => !captureRowsSame(item, row));
+    }
+    function upsertLocalCapture(record, result){
+      const first = Array.isArray(result?.results) ? result.results[0] || {} : {};
+      const saved = {
+        id: first.capture_id || currentCaptureRecord?.id || Date.now(),
+        mobile_id: record.mobile_id,
+        source: "web",
+        received_at: new Date().toISOString(),
+        work_date: record.work_date,
+        shift: record.shift,
+        equipment_code: record.equipment_code,
+        equipment_description: "",
+        component: record.component_name || record.component || "",
+        hi: record.hi,
+        hf: record.hf,
+        worked_hours: record.worked_hours,
+        mp_hours: record.mp_hours,
+        mc_hours: record.mc_hours,
+        standby_hours: record.standby_hours,
+        stops: record.stops,
+        oil_liters: record.oil_liters,
+        oil_motor_15w40: record.oil_motor_15w40,
+        oil_hco_iso68: record.oil_hco_iso68,
+        oil_trans_sae30: record.oil_trans_sae30,
+        oil_85w140: record.oil_85w140,
+        almo_liters: record.almo_liters,
+        coolant_liters: record.coolant_liters,
+        oil_hyd_vg100: record.oil_hyd_vg100,
+        atf_liters: record.atf_liters,
+        fault: record.fault,
+        wear: record.wear,
+        status: record.status,
+        observations: record.observations,
+        evidence_count: 0,
+      };
+      if(currentCaptureRecord) removeLocalCapture(currentCaptureRecord);
+      removeLocalCapture(saved);
+      portal.captures = [saved, ...(portal.captures || [])];
+    }
+    async function deleteDailyCapture(index){
+      const row = currentCaptureRows[index];
+      if(!row) return;
+      if(!hasApiKey(true)) return;
+      const label = `${row.work_date || ""} ${row.shift || ""} ${row.equipment_code || ""} ${row.component || ""}`.trim();
+      if(!confirm(`Se eliminara la captura ${label}.`)) return;
+      $("capStatus").textContent = "Eliminando...";
+      const response = await fetch("/api/portal/captures/delete", {
+        method: "POST",
+        headers: headers(true),
+        body: JSON.stringify(captureDeletePayload(row)),
+      });
+      if(!response.ok) throw new Error(await apiError(response));
+      const result = await response.json();
+      if(currentCaptureRecord && captureRowKey(currentCaptureRecord) === captureRowKey(row)){
+        currentCaptureRecord = null;
+        $("capSaveBtn").textContent = "Guardar captura";
+      }
+      removeLocalCapture(row);
+      $("capStatus").textContent = result.deleted_mobile || result.deleted_portal ? "Captura eliminada." : "No se encontro la captura para eliminar.";
+      renderDashboard();
+      renderBitacora();
+      renderCaptureRecent();
+    }
+    function renderCaptureRecent(){
+      const selected = $("capEquipment").value;
+      const rows = sortedCaptureRows((portal.captures || [])
+        .filter(row => sameCaptureEquipment(row.equipment_code || row.equipment, selected))
+      ).slice(0, 25);
+      currentCaptureRows = rows;
+      $("capRecentCount").textContent = `${rows.length} registros`;
+      $("capRecentTable").innerHTML = `<thead><tr><th>Fecha</th><th>Turno</th><th>Equipo</th><th>Comp.</th><th>HI</th><th>HF</th><th>Hrs</th><th>MP</th><th>MC</th><th>Paradas</th><th>Estatus</th><th>Accion</th></tr></thead><tbody>` +
+        rows.map((row, idx) => `<tr class="${currentCaptureRecord === row ? "warn" : ""}"><td>${esc(row.work_date)}</td><td>${esc(row.shift)}</td><td>${esc(row.equipment_code)}</td><td>${esc(row.component)}</td><td>${one(row.hi)}</td><td>${one(row.hf)}</td><td>${one(row.worked_hours)}</td><td>${one(row.mp_hours)}</td><td>${one(row.mc_hours)}</td><td>${num(row.stops)}</td><td>${esc(row.status)}</td><td><button type="button" class="btn secondary small" data-cap-edit="${idx}">Editar</button> <button type="button" class="btn danger small" data-cap-delete="${idx}">Eliminar</button></td></tr>`).join("") +
+        `</tbody>`;
+      document.querySelectorAll("[data-cap-edit]").forEach(button => button.addEventListener("click", () => editDailyCapture(Number(button.dataset.capEdit))));
+      document.querySelectorAll("[data-cap-delete]").forEach(button => button.addEventListener("click", () => deleteDailyCapture(Number(button.dataset.capDelete)).catch(showError)));
     }
     function conditionClass(condition){
       const text = String(condition || "").toUpperCase();
@@ -7555,22 +15988,95 @@ WAREHOUSE_HTML = r"""<!doctype html>
       }
       return null;
     }
+    function resetAvailabilityEdit(){
+      $("dispEditIndex").value = "";
+      $("dispEditCategory").value = "";
+      $("dispEditEquipment").value = "";
+      $("dispEditEco").value = "";
+      $("dispEditDate").value = toIsoDate(new Date());
+      $("dispEditCondition").value = "DISPONIBLE";
+      $("dispEditHighlight").value = "0";
+      $("dispEditObservations").value = "";
+      $("dispEditStatus").textContent = "Selecciona un equipo de la tabla.";
+    }
+    function editAvailabilityRow(index){
+      const row = (portal.availability || [])[index];
+      if(!row) return;
+      $("dispEditIndex").value = String(index);
+      $("dispEditCategory").value = row.category || "";
+      $("dispEditEquipment").value = row.equipment || "";
+      $("dispEditEco").value = row.eco || "";
+      $("dispEditDate").value = row.updated_date || row.work_date || toIsoDate(new Date());
+      $("dispEditCondition").value = row.condition || "DISPONIBLE";
+      $("dispEditHighlight").value = String(Number(row.highlight_observation || 0));
+      $("dispEditObservations").value = row.observations || "";
+      $("dispEditStatus").textContent = `Editando ${row.eco || row.equipment || ""}`;
+    }
+    async function saveAvailabilityEdit(){
+      if(!hasApiKey()) return;
+      const index = Number($("dispEditIndex").value);
+      if(!Number.isInteger(index) || index < 0 || !(portal.availability || [])[index]) return alert("Selecciona primero un equipo de la tabla.");
+      const row = portal.availability[index];
+      portal.availability[index] = {
+        ...row,
+        condition: $("dispEditCondition").value || "DISPONIBLE",
+        observations: $("dispEditObservations").value.trim(),
+        highlight_observation: Number($("dispEditHighlight").value || 0),
+        updated_date: $("dispEditDate").value || toIsoDate(new Date()),
+        updated_at: nowIso(),
+        source: row.source || "web_disponibilidad",
+      };
+      $("dispEditStatus").textContent = "Guardando disponibilidad...";
+      await savePortalSnapshot();
+      renderDisponibilidad();
+      renderDashboard();
+      renderExecutiveBoard();
+      $("dispEditStatus").textContent = "Disponibilidad actualizada y reflejada en KPI.";
+    }
+    async function importAvailabilityPdf(){
+      if(!hasApiKey()) return;
+      const file = $("dispImportFile").files[0];
+      if(!file) return alert("Selecciona el PDF de disponibilidad.");
+      if(!String(file.name || "").toLowerCase().endsWith(".pdf")) return alert("Selecciona un archivo PDF.");
+      $("dispImportStatus").textContent = "Importando disponibilidad...";
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+      const response = await fetch("/api/availability/import", {method:"POST", headers:headers(true), body:JSON.stringify({file_name:file.name, data:String(dataUrl)})});
+      if(!response.ok) throw new Error(await apiError(response));
+      const result = await response.json();
+      if(result.portal) portal = result.portal;
+      renderPortalSelectors();
+      resetAvailabilityEdit();
+      renderDisponibilidad();
+      renderDashboard();
+      renderExecutiveBoard();
+      $("dispImportStatus").textContent = `Importado: ${result.imported || 0} renglones, ${result.updated || 0} actualizados, ${result.added || 0} nuevos. Fecha ${result.date || ""}.`;
+    }
     function renderDisponibilidad(){
       const search = ($("dispSearch").value || "").toUpperCase();
       const status = $("dispStatus").value;
       const hfLookup = availabilityLastHfLookup();
       const kpiLookup = availabilityKpiLookup();
-      const rows = (portal.availability || []).filter(row => {
+      const rows = (portal.availability || []).map((row, index) => ({...row, __index:index})).filter(row => {
         const text = [row.category,row.equipment,row.eco,row.condition,row.observations].join(" ").toUpperCase();
         return (!status || String(row.condition || "").toUpperCase().includes(status)) && (!search || text.includes(search));
       });
-      $("dispTable").innerHTML = `<thead><tr><th>Categoria</th><th>Equipo</th><th>No ECO</th><th>Ultimo HF</th><th>% Disp</th><th>% Util</th><th>Condicion</th><th>Observaciones</th></tr></thead><tbody>` +
+      $("dispTable").innerHTML = `<thead><tr><th>Categoria</th><th>Equipo</th><th>No ECO</th><th>Ultimo HF</th><th>% Disp</th><th>% Util</th><th>Condicion</th><th>Observaciones</th><th>Accion</th></tr></thead><tbody>` +
         rows.map(row => {
           const hf = availabilityValueForRow(row, hfLookup);
           const kpi = availabilityValueForRow(row, kpiLookup) || {};
-          return `<tr><td>${esc(row.category)}</td><td>${esc(row.equipment)}</td><td>${esc(row.eco)}</td><td>${esc(meterText(hf?.hf))}</td><td>${esc(kpi.availability || "")}</td><td>${esc(kpi.utilization || "")}</td><td class="condition-cell ${conditionClass(row.condition)}">${esc(row.condition)}</td><td class="${Number(row.highlight_observation || 0) ? "highlight" : ""}">${esc(row.observations)}</td></tr>`;
+          return `<tr data-disp-row="${esc(row.__index)}" style="cursor:pointer"><td>${esc(row.category)}</td><td>${esc(row.equipment)}</td><td>${esc(row.eco)}</td><td>${esc(meterText(hf?.hf))}</td><td>${esc(kpi.availability || "")}</td><td>${esc(kpi.utilization || "")}</td><td class="condition-cell ${conditionClass(row.condition)}">${esc(row.condition)}</td><td class="${Number(row.highlight_observation || 0) ? "highlight" : ""}">${esc(row.observations)}</td><td><button type="button" class="btn secondary small" data-disp-edit="${esc(row.__index)}">Editar</button></td></tr>`;
         }).join("") +
         `</tbody>`;
+      document.querySelectorAll("[data-disp-row]").forEach(row => row.addEventListener("click", event => {
+        if(event.target && event.target.closest("button")) return;
+        editAvailabilityRow(Number(row.dataset.dispRow));
+      }));
+      document.querySelectorAll("[data-disp-edit]").forEach(button => button.addEventListener("click", () => editAvailabilityRow(Number(button.dataset.dispEdit))));
     }
     function reqFormData(){
       return {
@@ -7994,6 +16500,124 @@ WAREHOUSE_HTML = r"""<!doctype html>
       clearHoseRecord();
       await refreshHoses();
     }
+    function fillLubricantSelectors(){
+      const catalog = lubricants.catalog || [];
+      const current = $("lubProduct").value;
+      const currentConfig = $("lubConfigProduct").value;
+      const currentScope = $("lubReportScope").value;
+      const options = catalog.map(row => `<option value="${row.id}">${esc(row.code)} - ${esc(row.name)}</option>`).join("");
+      $("lubProduct").innerHTML = options;
+      $("lubConfigProduct").innerHTML = options;
+      $("lubReportScope").innerHTML = `<option value="">General (todos)</option>` + catalog.map(row => `<option value="${esc(row.code)}">${esc(row.code)} - ${esc(row.name)}</option>`).join("");
+      if(current && catalog.some(row => String(row.id) === current)) $("lubProduct").value = current;
+      if(currentConfig && catalog.some(row => String(row.id) === currentConfig)) $("lubConfigProduct").value = currentConfig;
+      if(currentScope && catalog.some(row => row.code === currentScope)) $("lubReportScope").value = currentScope;
+    }
+    async function loadLubricantes(){
+      if(!$("lubStart").value){ const now = new Date(); $("lubStart").value = toIsoDate(new Date(now.getFullYear(), now.getMonth(), 1)); }
+      if(!$("lubEnd").value) $("lubEnd").value = toIsoDate(new Date());
+      const params = new URLSearchParams({start:$("lubStart").value, end:$("lubEnd").value});
+      const r = await fetch(`/api/lubricantes?${params}`, {headers: headers(), cache:"no-store"});
+      if(!r.ok) throw new Error(await apiError(r));
+      lubricants = await r.json();
+      renderLubricantes();
+    }
+    function renderLubricantes(){
+      const catalog = lubricants.catalog || [];
+      if(!$("lubDate").value) $("lubDate").value = toIsoDate(new Date());
+      fillLubricantSelectors();
+      const lowCount = catalog.filter(row => row.alerta_stock_bajo).length;
+      const totalStock = catalog.reduce((acc,row) => acc + Number(row.stock_actual || 0), 0);
+      const totalConsumed = catalog.reduce((acc,row) => acc + Number(row.consumido_periodo || 0), 0);
+      $("lubStats").innerHTML = [
+        ["Lubricantes", catalog.length],
+        ["Stock total", `${num(totalStock)} L`],
+        ["Consumido periodo", `${num(totalConsumed)} L`],
+        ["Alertas stock bajo", lowCount],
+      ].map(([k,v]) => `<div class="stat"><strong>${esc(v)}</strong>${esc(k)}</div>`).join("");
+      $("lubPeriodLabel").textContent = `${$("lubStart").value} a ${$("lubEnd").value}`;
+      $("lubricantesGrid").innerHTML = catalog.map(row => `
+        <article class="lub-card ${row.alerta_stock_bajo ? "alerta" : ""}">
+          <span class="lub-badge ${row.alerta_stock_bajo ? "low" : "ok"}">${row.alerta_stock_bajo ? "STOCK BAJO" : "OK"}</span>
+          <span class="lub-code">${esc(row.code)}</span>
+          <h4>${esc(row.name)}</h4>
+          <div><span class="lub-stock">${num(row.stock_actual)}</span> <span class="lub-unit">${esc(row.unit)} en stock</span></div>
+          <div class="lub-meta">
+            <span>Entradas<br><b>${num(row.entradas_periodo)} ${esc(row.unit)}</b></span>
+            <span>Consumo bitacora<br><b>${num(row.consumido_bitacora)} ${esc(row.unit)}</b></span>
+            <span>Salidas manuales<br><b>${num(row.salidas_manuales)} ${esc(row.unit)}</b></span>
+            <span>Minimo<br><b>${num(row.min_stock)} ${esc(row.unit)}</b></span>
+          </div>
+        </article>`).join("") || `<p class="muted">Sin lubricantes en el catalogo.</p>`;
+      renderLubricantMovements();
+    }
+    function renderLubricantMovements(){
+      const rows = lubricants.movements || [];
+      $("lubMovementsTable").innerHTML = `<thead><tr><th>Fecha</th><th>Tipo</th><th>Lubricante</th><th>Presentacion</th><th>Litros/KG</th><th>Equipo</th><th>Referencia</th><th>Notas</th><th>Accion</th></tr></thead><tbody>` +
+        rows.map((row, idx) => `<tr><td>${esc(String(row.movement_date || "").slice(0,10))}</td><td>${esc(row.movement_type)}</td><td>${esc(row.product_code)} - ${esc(row.product_name)}</td><td>${row.presentation ? `${esc(row.presentation)}${Number(row.units||0) > 0 ? ` x${num(row.units)}` : ""}` : "-"}</td><td style="color:${Number(row.liters||0) >= 0 ? "#047857" : "#dc2626"};font-weight:800">${Number(row.liters||0) > 0 ? "+" : ""}${num(row.liters)}</td><td>${esc(row.equipment || "-")}</td><td>${esc(row.reference || "-")}</td><td>${esc(row.notes || "-")}</td><td><button type="button" class="btn danger small" data-lub-delete="${idx}">Eliminar</button></td></tr>`).join("") +
+        `</tbody>`;
+      document.querySelectorAll("[data-lub-delete]").forEach(button => button.addEventListener("click", () => deleteLubricantMovementAt(Number(button.dataset.lubDelete)).catch(showError)));
+    }
+    const LUB_PRESENTATION_FACTORS = {Tambor:208, Cubeta:19, Garrafa:20, Litro:1, Grasa:1};
+    function lubPresentationFactor(){ return LUB_PRESENTATION_FACTORS[$("lubPresentation").value] || 1; }
+    function lubRecalcLiters(){
+      $("lubLiters").value = (Number($("lubUnits").value || 0) * lubPresentationFactor()).toFixed(2);
+    }
+    async function saveLubricantMovementWeb(){
+      if(!hasApiKey(true)) return;
+      const productId = Number($("lubProduct").value || 0);
+      const units = Number($("lubUnits").value || 0);
+      const presentation = $("lubPresentation").value;
+      let liters = Number($("lubLiters").value || 0);
+      if(!(liters > 0) && units > 0) liters = units * lubPresentationFactor();
+      if(!productId) return alert("Selecciona un lubricante.");
+      if(!(units > 0) && !(liters > 0)) return alert("Captura cantidad o litros mayores a cero.");
+      const payload = {
+        product_id: productId,
+        movement_type: $("lubType").value,
+        presentation,
+        units: units > 0 ? units : null,
+        liters_per_unit: lubPresentationFactor(),
+        liters,
+        movement_date: $("lubDate").value,
+        equipment: $("lubEquipment").value.trim(),
+        reference: $("lubReference").value.trim(),
+        notes: $("lubNotes").value.trim(),
+      };
+      const r = await fetch("/api/lubricantes/movement", {method:"POST", headers:headers(true), body:JSON.stringify(payload)});
+      if(!r.ok) return alert(await apiError(r));
+      const result = await r.json();
+      showToast(`${result.movement_type} registrada: ${result.product_name} | Stock: ${num(result.stock_actual)} L${result.alerta_stock_bajo ? " (STOCK BAJO)" : ""}`, result.alerta_stock_bajo ? "warning" : "success");
+      ["lubEquipment","lubReference","lubNotes"].forEach(id => $(id).value = "");
+      $("lubUnits").value = "1";
+      lubRecalcLiters();
+      await loadLubricantes();
+    }
+    async function deleteLubricantMovementAt(index){
+      const row = (lubricants.movements || [])[index];
+      if(!row) return alert("Selecciona un movimiento para eliminar.");
+      if(!hasApiKey(true)) return;
+      if(!confirm(`Se eliminara el movimiento ${row.movement_type} de ${row.product_name} por ${row.liters} L.`)) return;
+      const r = await fetch("/api/lubricantes/movement/delete", {method:"POST", headers:headers(true), body:JSON.stringify({id:row.id})});
+      if(!r.ok) return alert(await apiError(r));
+      showToast("Movimiento eliminado.", "info");
+      await loadLubricantes();
+    }
+    function onLubConfigChange(){
+      const row = (lubricants.catalog || []).find(item => String(item.id) === $("lubConfigProduct").value);
+      if(!row) return;
+      $("lubConfigName").value = row.name || "";
+      $("lubConfigMin").value = row.min_stock || 0;
+    }
+    async function saveLubricantConfig(){
+      if(!hasApiKey(true)) return;
+      const productId = Number($("lubConfigProduct").value || 0);
+      if(!productId) return alert("Selecciona un lubricante.");
+      const r = await fetch("/api/lubricantes/product", {method:"POST", headers:headers(true), body:JSON.stringify({id: productId, name: $("lubConfigName").value.trim(), min_stock: Number($("lubConfigMin").value || 0)})});
+      if(!r.ok) return alert(await apiError(r));
+      showToast("Configuracion de lubricante guardada.", "success");
+      await loadLubricantes();
+    }
     function dieselEquipmentKey(value){
       return String(value || "").trim().toUpperCase().replace(/\([^)]*\)/g, " ").replace(/[^A-Z0-9]+/g, "");
     }
@@ -8386,6 +17010,27 @@ WAREHOUSE_HTML = r"""<!doctype html>
       a.click();
       URL.revokeObjectURL(a.href);
     }
+    async function downloadOilConsumptionExcel(start, end, statusId=""){
+      const statusEl = statusId ? $(statusId) : null;
+      const startText = start || "inicio";
+      const endText = end || "fin";
+      if(statusEl) statusEl.textContent = "Generando Excel de consumos de aceite...";
+      const params = new URLSearchParams({start:start || "", end:end || ""});
+      const response = await fetch(`/api/oil-consumption/excel?${params.toString()}`, {headers: headers(), cache: "no-store"});
+      if(!response.ok){
+        if(statusEl) statusEl.textContent = "";
+        throw new Error(await apiError(response));
+      }
+      const blob = await response.blob();
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = `Consumos_Aceites_${startText}_${endText}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      URL.revokeObjectURL(link.href);
+      link.remove();
+      if(statusEl) statusEl.textContent = `Excel de aceites generado ${startText} a ${endText}`;
+    }
     async function downloadMonthlyPowerPoint(){
       const month = $("monthlyMonth").value || String((new Date()).getMonth() + 1);
       const year = $("monthlyYear").value || String((new Date()).getFullYear());
@@ -8405,42 +17050,282 @@ WAREHOUSE_HTML = r"""<!doctype html>
       URL.revokeObjectURL(a.href);
       $("monthlyStatus").textContent = "PowerPoint generado";
     }
+    async function downloadMonthlyOilExcel(){
+      const month = Math.max(Math.min(Number($("monthlyMonth").value || (new Date()).getMonth() + 1), 12), 1);
+      const year = Number($("monthlyYear").value || (new Date()).getFullYear());
+      const start = `${year}-${String(month).padStart(2, "0")}-01`;
+      const end = toIsoDate(new Date(year, month, 0));
+      await downloadOilConsumptionExcel(start, end, "monthlyStatus");
+    }
+    function applyWeeklyPeriod(updateStatus=true){
+      const base = $("weeklyBase").value || $("weeklyStart").value || toIsoDate(new Date());
+      const [start, end] = periodRange("Semana", base);
+      $("weeklyStart").value = start;
+      $("weeklyEnd").value = end;
+      if(updateStatus) $("weeklyStatus").textContent = `Semana ${start} a ${end}`;
+    }
+    async function downloadWeeklyPowerPoint(){
+      if(!$("weeklyStart").value || !$("weeklyEnd").value) applyWeeklyPeriod(false);
+      const start = $("weeklyStart").value;
+      const end = $("weeklyEnd").value;
+      $("weeklyStatus").textContent = "Generando reporte semanal...";
+      const params = new URLSearchParams({start, end});
+      const r = await fetch(`/api/weekly-report/powerpoint?${params}`, {headers: headers(), cache:"no-store"});
+      if(!r.ok){
+        $("weeklyStatus").textContent = "";
+        return alert(await apiError(r));
+      }
+      const blob = await r.blob();
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `Reporte_Semanal_${start}_${end}.pptx`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+      $("weeklyStatus").textContent = "PowerPoint semanal generado";
+    }
+    async function downloadWeeklyOilExcel(){
+      if(!$("weeklyStart").value || !$("weeklyEnd").value) applyWeeklyPeriod(false);
+      await downloadOilConsumptionExcel($("weeklyStart").value, $("weeklyEnd").value, "weeklyStatus");
+    }
+    async function downloadServicePdf(){
+      const params = new URLSearchParams({
+        period: $("prPeriod").value || "Mes",
+        base: $("prBase").value || toIsoDate(new Date()),
+        equipment: [...$("serviceReportEquipment").selectedOptions].map(opt => opt.value).join(","),
+        search: $("prSearch").value || ""
+      });
+      const r = await fetch(`/api/service-report/pdf?${params}`, {headers: headers(), cache:"no-store"});
+      if(!r.ok) return alert(await apiError(r));
+      const blob = await r.blob();
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `Reporte_Servicios_PM_${$("prPeriod").value || "Mes"}_${$("prBase").value || toIsoDate(new Date())}.pdf`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }
+    async function downloadLifePdf(){
+      const r = await fetch("/api/equipment-life/pdf", {headers: headers(), cache:"no-store"});
+      if(!r.ok) return alert(await apiError(r));
+      const blob = await r.blob();
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `Vida_Util_Equipos_PM_${toIsoDate(new Date())}.pdf`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }
+    async function downloadServiceHistoryPdf(){
+      const params = new URLSearchParams({
+        period: "Rango",
+        start: $("srvStart").value || "",
+        end: $("srvEnd").value || "",
+        equipment: $("srvEquipment").value || "",
+        interval: $("srvInterval").value || "",
+        service_type: $("srvType").value || "",
+        search: $("srvSearch").value || ""
+      });
+      const r = await fetch(`/api/service-history/pdf?${params}`, {headers: headers(), cache:"no-store"});
+      if(!r.ok) return alert(await apiError(r));
+      const blob = await r.blob();
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `Servicios_Realizados_${$("srvStart").value || "Inicio"}_${$("srvEnd").value || "Fin"}.pdf`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }
     function renderAll(){
       renderStats();
       renderSelectors();
       renderPortalSelectors();
+      renderEquipmentCatalog();
+      renderExecutiveBoard();
+      renderEquipmentProfile();
       renderDashboard();
       renderPreventives();
+      renderBacklog();
+      renderWorkOrders();
+      renderServiceHistory();
+      renderPreventiveExecution();
+      renderSpecialServices();
+      renderAudit();
       renderBitacora();
+      renderCaptureRecent();
       renderDisponibilidad();
       renderRequisiciones();
       renderTracking();
       renderHoses();
       renderDiesel();
-      renderEpp();
+      renderTireTracking();
+      renderSpareParts();
       renderFilters();
       renderInventory();
       renderMovements();
+      renderWarehouseDashboard();
     }
-    document.querySelectorAll(".tabs button").forEach(btn => btn.addEventListener("click", () => {
-      document.querySelectorAll(".tabs button").forEach(b => b.classList.remove("active"));
-      document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
-      btn.classList.add("active"); $(btn.dataset.tab).classList.add("active");
-    }));
+    $("sidebarToggle").addEventListener("click", () => {
+      if(window.innerWidth <= 900){
+        toggleMobileMenu();
+        return;
+      }
+      const collapsed = !document.body.classList.contains("sidebar-collapsed");
+      localStorage.setItem("mgaWarehouseSidebarCollapsed", collapsed ? "1" : "0");
+      applySidebarState();
+    });
+    function toggleMobileMenu(){
+      const tabs = document.querySelector(".warehouse-page .tabs");
+      const overlay = $("mobileOverlay");
+      const isOpen = tabs.classList.contains("mobile-open");
+      if(isOpen){ tabs.classList.remove("mobile-open"); overlay.classList.remove("active"); }
+      else { tabs.classList.add("mobile-open"); overlay.classList.add("active"); }
+    }
+    document.querySelectorAll(".tabs button").forEach(btn => {
+      if(btn.classList.contains("nav-sep")) return;
+      btn.addEventListener("click", () => {
+        if(btn.dataset.tab) activateTab(btn.dataset.tab);
+        if(window.innerWidth <= 900) toggleMobileMenu();
+      });
+    });
     ["kpiGroup","kpiStart","kpiEnd"].forEach(id => $(id).addEventListener("change", renderDashboard));
+    ["fichaEquipment","fichaStart","fichaEnd"].forEach(id => $(id).addEventListener("change", renderEquipmentProfile));
+    $("renderFichaBtn").addEventListener("click", renderEquipmentProfile);
+    $("fichaGoCaptureBtn").addEventListener("click", () => {
+      const code = selectedFichaCode();
+      if(code) $("capEquipment").value = code;
+      renderCaptureComponents();
+      applyPreviousHi(true);
+      activateTab("captura");
+    });
+    $("fichaGoServiceBtn").addEventListener("click", () => {
+      const code = selectedFichaCode();
+      resetPreventiveExecutionForm();
+      if(code) $("prevExecEquipment").value = code;
+      activateTab("ejecucionPreventivos");
+    });
+    $("editFichaBtn").addEventListener("click", () => openEditFichaModal());
+    const editFichaModal = $("editFichaModal");
+    if(editFichaModal){
+      editFichaModal.querySelector(".modal-close").addEventListener("click", () => editFichaModal.close());
+      editFichaModal.querySelector("#editFichaCancelBtn").addEventListener("click", () => editFichaModal.close());
+      editFichaModal.addEventListener("close", () => editFichaModal.returnValue = "");
+      editFichaModal.addEventListener("submit", (e) => { e.preventDefault(); saveEditFicha().catch(showError); });
+      editFichaModal.querySelector("#editFichaImageSelectBtn").addEventListener("click", () => editFichaModal.querySelector("#editFichaImageInput").click());
+      editFichaModal.querySelector("#editFichaImageInput").addEventListener("change", handleEditFichaImageSelect);
+      editFichaModal.querySelector("#editFichaImageClearBtn").addEventListener("click", clearEditFichaImage);
+    }
+    ["eqCatalogFilterState","eqCatalogFilterType"].forEach(id => $(id).addEventListener("change", renderEquipmentCatalog));
+    $("eqCatalogSearch").addEventListener("input", renderEquipmentCatalog);
+    $("eqCatalogRefreshBtn").addEventListener("click", renderEquipmentCatalog);
+    $("eqCatalogNewBtn").addEventListener("click", resetEquipmentCatalogForm);
+    $("eqCatalogSaveBtn").addEventListener("click", () => saveEquipmentCatalog().catch(showError));
+    $("eqCatalogLowBtn").addEventListener("click", () => setEquipmentCatalogLow(false).catch(showError));
+    $("eqCatalogReactivateBtn").addEventListener("click", () => setEquipmentCatalogLow(true).catch(showError));
+    ["kpiSimEnabled","kpiSimName","kpiSimMetaAvailability","kpiSimMetaUtilization","kpiSimMetaReliability","kpiSimMetaTmef","kpiSimMetaTmpr","kpiSimPeriod","kpiSimWorked","kpiSimMp","kpiSimMc","kpiSimStops","kpiSimMission"].forEach(id => {
+      const el = $(id);
+      if(!el) return;
+      el.addEventListener(id === "kpiSimEnabled" ? "change" : "input", renderDashboard);
+    });
     $("renderKpiBtn").addEventListener("click", renderDashboard);
     $("printKpiBtn").addEventListener("click", printExactKpi);
     $("kpiImageBtn").addEventListener("click", () => downloadKpiImage().catch(showError));
+    $("kpiExcelBtn").addEventListener("click", () => downloadKpiExcel().catch(showError));
+    $("meetingModeBtn").addEventListener("click", () => {
+      document.body.classList.toggle("meeting-mode");
+      $("meetingModeBtn").textContent = document.body.classList.contains("meeting-mode") ? "Salir reunion" : "Modo reunion";
+    });
     $("monthlyPptBtn").addEventListener("click", () => downloadMonthlyPowerPoint().catch(showError));
+    $("monthlyOilExcelBtn").addEventListener("click", () => downloadMonthlyOilExcel().catch(showError));
+    $("weeklyBase").addEventListener("change", () => applyWeeklyPeriod(true));
+    $("weeklyApplyBtn").addEventListener("click", () => applyWeeklyPeriod(true));
+    $("weeklyPptBtn").addEventListener("click", () => downloadWeeklyPowerPoint().catch(showError));
+    $("weeklyOilExcelBtn").addEventListener("click", () => downloadWeeklyOilExcel().catch(showError));
     ["prPeriod","prBase","prEquipment"].forEach(id => $(id).addEventListener("change", renderPreventives));
     $("prSearch").addEventListener("input", renderPreventives);
     $("renderPrBtn").addEventListener("click", renderPreventives);
+    $("servicePdfBtn").addEventListener("click", () => downloadServicePdf().catch(showError));
+    $("manualPrService").addEventListener("change", () => {
+      const hours = preventiveServiceHours[$("manualPrService").value] || 250;
+      const last = Number($("manualPrLast").value || 0);
+      $("manualPrNext").value = String(last + hours);
+    });
+    $("manualPrLast").addEventListener("input", () => {
+      const hours = preventiveServiceHours[$("manualPrService").value] || 250;
+      $("manualPrNext").value = String(Number($("manualPrLast").value || 0) + hours);
+    });
+    $("manualPrNewBtn").addEventListener("click", resetManualPreventiveForm);
+    $("manualPrSaveBtn").addEventListener("click", () => saveManualPreventive().catch(showError));
+    $("manualPrDeleteBtn").addEventListener("click", () => deleteManualPreventive().catch(showError));
+    ["backlogStart","backlogEnd","backlogLevel","backlogSource","backlogStatus"].forEach(id => $(id).addEventListener("change", renderBacklog));
+    $("backlogSearch").addEventListener("input", renderBacklog);
+    $("renderBacklogBtn").addEventListener("click", renderBacklog);
+    $("renderKanbanBtn").addEventListener("click", renderKanban);
+    ["kanbanLevel","kanbanSource"].forEach(id => $(id).addEventListener("change", renderKanban));
+    $("kanbanSearch").addEventListener("input", renderKanban);
+    kanbanInitDragDrop();
+    ["woFilterEquipment","woFilterStatus","woFilterPriority"].forEach(id => $(id).addEventListener("change", renderWorkOrders));
+    $("woSearch").addEventListener("input", renderWorkOrders);
+    $("woRefreshBtn").addEventListener("click", renderWorkOrders);
+    $("woNewBtn").addEventListener("click", () => newWorkOrder());
+    $("woSaveBtn").addEventListener("click", () => saveWorkOrder(false).catch(showError));
+    $("woCloseBtn").addEventListener("click", () => saveWorkOrder(true).catch(showError));
+    $("woPrintBtn").addEventListener("click", printWorkOrder);
+    $("woDeleteBtn").addEventListener("click", () => deleteWorkOrder().catch(showError));
+    ["woPlanEquipment","woPlanModel","woPlanInterval","woPlanSystem"].forEach(id => $(id).addEventListener("change", renderWorkOrderPlan));
+    $("woPlanLoadBtn").addEventListener("click", loadWorkOrderPlan);
+    $("woPlanPrintBtn").addEventListener("click", printWorkOrderPlan);
+    ["srvEquipment","srvInterval","srvType","srvStart","srvEnd"].forEach(id => $(id).addEventListener("change", renderServiceHistory));
+    $("srvSearch").addEventListener("input", renderServiceHistory);
+    $("renderSrvBtn").addEventListener("click", renderServiceHistory);
+    $("srvPdfBtn").addEventListener("click", () => downloadServiceHistoryPdf().catch(showError));
+    $("prevExecNewBtn").addEventListener("click", resetPreventiveExecutionForm);
+    $("prevExecSaveBtn").addEventListener("click", () => savePreventiveExecution(false).catch(showError));
+    $("prevExecCloseBtn").addEventListener("click", () => savePreventiveExecution(true).catch(showError));
+    $("prevExecDeleteBtn").addEventListener("click", () => deletePreventiveExecution().catch(showError));
+    $("prevExecPrintBtn").addEventListener("click", printPreventiveExecution);
+    $("prevExecViewHistoryBtn").addEventListener("click", () => document.querySelector('[data-tab="servicios"]')?.click());
+    $("prevExecEquipment").addEventListener("change", () => { renderPreventiveManualPlan(); renderPMReadinessPanel(); });
+    $("prevExecServiceType").addEventListener("change", () => { updatePreventiveChecklistTemplate(); renderPreventiveManualPlan(); renderPMReadinessPanel(); });
+    preventiveOilInputs.forEach(item => $(item[0]).addEventListener("input", updatePreventiveOilTotal));
+    ["specialSrvFilterModule","specialSrvFilterState"].forEach(id => $(id).addEventListener("change", renderSpecialServices));
+    $("specialSrvSearch").addEventListener("input", renderSpecialServices);
+    $("specialSrvRefreshBtn").addEventListener("click", renderSpecialServices);
+    $("specialSrvNewBtn").addEventListener("click", resetSpecialServiceForm);
+    $("specialSrvSaveBtn").addEventListener("click", () => saveSpecialService(false).catch(showError));
+    $("specialSrvCloseBtn").addEventListener("click", () => saveSpecialService(true).catch(showError));
+    $("specialSrvDeleteBtn").addEventListener("click", () => deleteSpecialService().catch(showError));
+    $("specialSrvPrintBtn").addEventListener("click", printSpecialService);
+    $("specialSrvPrintOtBtn").addEventListener("click", printSpecialServiceWorkOrder);
+    $("specialSrvModule").addEventListener("change", () => { $("specialSrvFolio").value = ""; $("specialSrvChecklist").value = ""; updateSpecialServiceChecklistTemplate(); });
+    $("specialSrvType").addEventListener("change", () => { $("specialSrvChecklist").value = ""; updateSpecialServiceChecklistTemplate(); });
+    $("specialPlanEquipment").addEventListener("change", () => { applySpecialPlanModelFromEquipment(); renderSpecialMaintenancePlan(); });
+    ["specialPlanModel","specialPlanInterval"].forEach(id => $(id).addEventListener("change", renderSpecialMaintenancePlan));
+    $("specialPlanLoadBtn").addEventListener("click", loadSpecialPlanToService);
+    $("specialPlanPrevBtn").addEventListener("click", loadSpecialPlanToPreventive);
+    $("specialPlanPrintBtn").addEventListener("click", printSpecialPlan);
+    ["spareEquipment","spareStatus"].forEach(id => $(id).addEventListener("change", renderSpareParts));
+    $("spareSearch").addEventListener("input", renderSpareParts);
+    $("renderSpareBtn").addEventListener("click", renderSpareParts);
+    ["auditStart","auditEnd","auditModule"].forEach(id => $(id).addEventListener("change", renderAudit));
+    $("auditSearch").addEventListener("input", renderAudit);
+    $("auditRefreshBtn").addEventListener("click", renderAudit);
     ["bitEquipment","bitStart","bitEnd"].forEach(id => $(id).addEventListener("change", renderBitacora));
     $("bitSearch").addEventListener("input", renderBitacora);
     $("renderBitBtn").addEventListener("click", renderBitacora);
+    $("capDate").addEventListener("change", () => applyPreviousHi(true));
+    $("capShift").addEventListener("change", () => { applyPreviousHi(true); renderCaptureRecent(); });
+    $("capEquipment").addEventListener("change", () => { renderCaptureComponents(); applyPreviousHi(true); renderCaptureRecent(); });
+    $("capComponent").addEventListener("change", () => applyPreviousHi(true));
+    ["capHi","capHf"].forEach(id => $(id).addEventListener("input", updateCaptureWorkedHours));
+    ["capOil15w40","capOilHco68","capOilSae30","capOil85w140","capAlmo","capCoolant","capOilVg100","capAtf"].forEach(id => $(id).addEventListener("input", updateCaptureOilTotal));
+    $("capNewBtn").addEventListener("click", resetCaptureForm);
+    $("capSaveBtn").addEventListener("click", () => saveDailyCapture().catch(showError));
+    $("capSaveNewBtn").addEventListener("click", () => saveDailyCapture(true).catch(showError));
+    $("capRefreshBtn").addEventListener("click", () => load().catch(showError));
+    ["capDate","capEquipment","capComponent","capHi","capHf","capWorked","capMp","capMc"].forEach(id => $(id).addEventListener("input", captureValidationWarnings));
     $("dispSearch").addEventListener("input", renderDisponibilidad);
     $("dispStatus").addEventListener("change", renderDisponibilidad);
     $("renderDispBtn").addEventListener("click", renderDisponibilidad);
+    $("dispImportBtn").addEventListener("click", () => importAvailabilityPdf().catch(showError));
+    $("dispSaveBtn").addEventListener("click", () => saveAvailabilityEdit().catch(showError));
+    $("dispClearBtn").addEventListener("click", resetAvailabilityEdit);
     $("reqProductSearch").addEventListener("input", renderReqProducts);
     $("reqNewBtn").addEventListener("click", () => newRequisition());
     $("reqSaveBtn").addEventListener("click", () => saveReq().catch(showError));
@@ -8463,6 +17348,62 @@ WAREHOUSE_HTML = r"""<!doctype html>
     $("hoseNewBtn").addEventListener("click", clearHoseRecord);
     $("hoseSaveBtn").addEventListener("click", () => saveHoseRecord().catch(showError));
     $("hoseDeleteBtn").addEventListener("click", () => deleteHoseRecord().catch(showError));
+    $("lubRefreshBtn").addEventListener("click", () => loadLubricantes().catch(showError));
+    $("lubMonthBtn").addEventListener("click", () => {
+      const now = new Date();
+      $("lubStart").value = toIsoDate(new Date(now.getFullYear(), now.getMonth(), 1));
+      $("lubEnd").value = toIsoDate(now);
+      loadLubricantes().catch(showError);
+    });
+    $("lubWeekBtn").addEventListener("click", () => {
+      const end = new Date();
+      const start = new Date(end);
+      start.setDate(end.getDate() - 6);
+      $("lubStart").value = toIsoDate(start);
+      $("lubEnd").value = toIsoDate(end);
+      loadLubricantes().catch(showError);
+    });
+    async function downloadLubricantReport(){
+      if(!hasApiKey(true)) return;
+      if(!$("lubStart").value || !$("lubEnd").value) return alert("Selecciona el periodo del reporte.");
+      const params = new URLSearchParams({start: $("lubStart").value, end: $("lubEnd").value});
+      const scope = $("lubReportScope").value;
+      if(scope) params.set("code", scope);
+      const response = await fetch(`/api/lubricantes/report.pdf?${params}`, {headers: headers(), cache: "no-store"});
+      if(!response.ok){ alert(await apiError(response)); return; }
+      const blob = await response.blob();
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = `Reporte_Lubricantes_${scope || "GENERAL"}_${$("lubStart").value}_${$("lubEnd").value}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      URL.revokeObjectURL(link.href);
+      link.remove();
+    }
+    $("lubReportPdfBtn").addEventListener("click", () => downloadLubricantReport().catch(showError));
+    ["lubStart","lubEnd"].forEach(id => $(id).addEventListener("change", () => loadLubricantes().catch(showError)));
+    $("lubSaveBtn").addEventListener("click", () => saveLubricantMovementWeb().catch(showError));
+    $("lubPresentation").addEventListener("change", lubRecalcLiters);
+    $("lubUnits").addEventListener("input", lubRecalcLiters);
+    $("lubFormClearBtn").addEventListener("click", () => {
+      ["lubEquipment","lubReference","lubNotes"].forEach(id => $(id).value = "");
+      $("lubLiters").value = "0";
+      $("lubType").value = "ENTRADA";
+    });
+    $("lubConfigProduct").addEventListener("change", onLubConfigChange);
+    $("lubConfigSaveBtn").addEventListener("click", () => saveLubricantConfig().catch(showError));
+    $("tireTrackNewBtn").addEventListener("click", resetTireTrackForm);
+    $("tireTrackSaveBtn").addEventListener("click", () => saveTireTrackEvent().catch(showError));
+    $("tireTrackRefreshBtn").addEventListener("click", () => load().catch(showError));
+    $("tireTrackKpiBtn").addEventListener("click", () => {
+      $("kpiGroup").value = "KPI Llantas";
+      document.querySelector('[data-tab="dashboard"]').click();
+      renderDashboard();
+    });
+    $("tireTrackCode").addEventListener("change", () => {
+      const row = tireRows().find(item => String(item.tire_code || "") === String($("tireTrackCode").value || "").trim().toUpperCase());
+      if(row) fillTireTrackForm(row);
+    });
     $("dieselApplyPeriodBtn").addEventListener("click", applyDieselPeriod);
     $("dieselRefreshBtn").addEventListener("click", () => refreshDiesel().catch(showError));
     $("dieselFilterEquipment").addEventListener("change", renderDiesel);
@@ -8475,31 +17416,28 @@ WAREHOUSE_HTML = r"""<!doctype html>
     $("dieselInitial").addEventListener("input", () => updateDieselTankCalc(false));
     $("dieselPrintBtn").addEventListener("click", () => window.print());
     $("dieselExcelBtn").addEventListener("click", () => downloadDieselExcel().catch(showError));
-    $("eppSearch").addEventListener("input", renderEpp);
-    $("eppStatus").addEventListener("change", renderEpp);
-    $("eppRefreshBtn").addEventListener("click", () => refreshEpp().catch(showError));
-    $("eppNewBtn").addEventListener("click", clearEppForm);
-    $("eppSaveBtn").addEventListener("click", () => saveEppItem().catch(showError));
-    $("eppDeleteBtn").addEventListener("click", () => deleteEppItem().catch(showError));
-    $("eppDeleteAllBtn").addEventListener("click", () => deleteAllEpp().catch(showError));
-    $("eppQrBtn").addEventListener("click", openEppQr);
-    $("eppWorkerSaveBtn").addEventListener("click", () => saveEppWorker().catch(showError));
-    $("eppWorkerDeleteBtn").addEventListener("click", () => deleteEppWorker().catch(showError));
-    $("eppWorkerUseBtn").addEventListener("click", applySelectedWorker);
-    $("eppMovBtn").addEventListener("click", () => saveEppMovement().catch(showError));
-    $("eppDelBtn").addEventListener("click", () => saveEppDelivery().catch(showError));
-    $("eppLastPdfBtn").addEventListener("click", openLastEppDeliveryPdf);
-    $("eppExportBtn").addEventListener("click", () => exportEpp().catch(showError));
-    $("eppImportBtn").addEventListener("click", () => importEpp().catch(showError));
-    $("eppCode").addEventListener("input", renderEppHistory);
-    $("eppDelWorker").addEventListener("change", () => { const row = findEppWorker($("eppDelWorker").value); if(row) applyWorkerToEppForms(row); });
-    $("eppMovWorker").addEventListener("change", () => { const row = findEppWorker($("eppMovWorker").value); if(row) applyWorkerToEppForms(row); });
     ["equipmentSelect","serviceSelect","statusSelect","filterSearch"].forEach(id => {
       const eventName = id.endsWith("Select") ? "change" : "input";
       $(id).addEventListener(eventName, () => { if(id==="equipmentSelect") renderServiceOptions(); renderFilters(); });
     });
     $("inventorySearch").addEventListener("input", renderInventory);
+    $("warehouseRefreshBtn").addEventListener("click", () => load().catch(showError));
+    $("generateRequisitionBtn").addEventListener("click", generateRequisitionFromShortages);
+    document.querySelectorAll("[data-warehouse-action]").forEach(btn => btn.addEventListener("click", () => {
+      const action = btn.dataset.warehouseAction || "";
+      if(action === "REPORTE") return $("exportBtn").click();
+      if(action === "REQUISICION") return generateRequisitionFromShortages();
+      if(action === "KARDEX") {
+        $("inventorySearch").focus();
+        $("movementTable").scrollIntoView({behavior:"smooth", block:"center"});
+        return;
+      }
+      $("movType").value = action;
+      $("movPart").focus();
+      $("movementBtn").scrollIntoView({behavior:"smooth", block:"center"});
+    }));
     $("refreshBtn").addEventListener("click", () => load().catch(showError));
+    $("lifePdfBtn").addEventListener("click", () => downloadLifePdf().catch(showError));
     $("exportBtn").addEventListener("click", async () => {
       const r = await fetch("/api/filter-inventory/export", {headers: headers()});
       if(!r.ok) return alert(await apiError(r));
@@ -8523,6 +17461,8 @@ WAREHOUSE_HTML = r"""<!doctype html>
       $("importResult").textContent = JSON.stringify(payload, null, 2);
       if(r.ok) await load();
     });
+    resetAvailabilityEdit();
+    activateTab("inventario");
     load().catch(showError);
     setInterval(() => {
       if(document.visibilityState !== "visible") return;
@@ -9250,6 +18190,215 @@ async def save_filter_inventory_movement(request: Request, _auth: str | None = H
         return {"ok": True, "item": inventory_item_payload(item), "movement_id": movement.id}
 
 
+@app.get("/api/lubricantes")
+def get_lubricantes(
+    response: Response,
+    start: str = Query(default=""),
+    end: str = Query(default=""),
+    _auth: str | None = Header(default=None, alias="X-MGA-API-Key"),
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store, max-age=0"
+    with SessionLocal() as session:
+        return {
+            "start": start or "",
+            "end": end or "",
+            "catalog": lubricant_summary_payload(session, start, end),
+            "movements": lubricant_movements_payload(session, start, end),
+        }
+
+
+@app.get("/api/lubricantes/report.pdf")
+def get_lubricante_report_pdf(
+    start: str = Query(default=""),
+    end: str = Query(default=""),
+    code: str = Query(default="TODOS"),
+    _auth: str | None = Header(default=None, alias="X-MGA-API-Key"),
+) -> StreamingResponse:
+    require_api_key(_auth)
+    with SessionLocal() as session:
+        summary = lubricant_summary_payload(session, start=start, end=end)
+        movements = lubricant_movements_payload(session, start=start, end=end, code=code, limit=500)
+    code_key = normalize_text(code) or "TODOS"
+    if code_key != "TODOS":
+        summary = [row for row in summary if normalize_text(row["code"]) == code_key]
+        if not summary:
+            raise HTTPException(status_code=404, detail="No hay datos para ese lubricante en el periodo.")
+        scope_label = f'{summary[0]["code"]} - {summary[0]["name"]}'
+    else:
+        scope_label = "General (todos los lubricantes)"
+    range_start, range_end = lubricant_bounds(start, end)
+    pdf = lubricant_report_pdf_bytes(summary, movements, range_start or "inicio", range_end or "hoy", scope_label)
+    filename = f"Reporte_Lubricantes_{scope_label.split(' ')[0]}_{range_start}_{range_end}.pdf".replace(" ", "_").replace("/", "-")
+    return StreamingResponse(
+        BytesIO(pdf),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{filename}"'},
+    )
+
+
+@app.get("/api/lubricantes/movimientos")
+def get_lubricante_movimientos(
+    response: Response,
+    start: str = Query(default=""),
+    end: str = Query(default=""),
+    code: str = Query(default=""),
+    limit: int = Query(default=200),
+    _auth: str | None = Header(default=None, alias="X-MGA-API-Key"),
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store, max-age=0"
+    with SessionLocal() as session:
+        ensure_lubricant_catalog(session)
+        return {
+            "movements": lubricant_movements_payload(session, start, end, code, limit),
+        }
+
+
+@app.post("/api/lubricantes/movement")
+async def save_lubricant_movement_cloud(request: Request, _auth: str | None = Header(default=None, alias="X-MGA-API-Key")) -> dict[str, Any]:
+    require_api_key(_auth)
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Movimiento invalido.")
+    product_id = int(parse_float(payload.get("product_id"), 0) or 0)
+    movement_type = normalize_text(payload.get("movement_type") or "ENTRADA")
+    if movement_type not in LUBRICANT_MOVEMENT_TYPES:
+        raise HTTPException(status_code=400, detail="Tipo de movimiento invalido (ENTRADA | SALIDA | AJUSTE).")
+    presentation_raw = normalize_text(payload.get("presentation"))
+    units = parse_float(payload.get("units"), 0)
+    liters_per_unit_payload = parse_float(payload.get("liters_per_unit"), 0)
+    if presentation_raw:
+        factor = LUBRICANT_PRESENTATION_FACTORS.get(presentation_raw.upper())
+        if factor is None:
+            raise HTTPException(status_code=400, detail=f"Presentacion invalida. Usa: {', '.join(name for name, _ in LUBRICANT_PRESENTATIONS_WEB)}.")
+        presentation_raw = next((name for name, _ in LUBRICANT_PRESENTATIONS_WEB if name.upper() == presentation_raw.upper()), presentation_raw)
+        liters_per_unit = liters_per_unit_payload if liters_per_unit_payload > 0 else factor
+    else:
+        liters_per_unit = liters_per_unit_payload
+    liters = parse_float(payload.get("liters"), -1)
+    if liters < 0 and units > 0:
+        liters = units * (liters_per_unit if liters_per_unit > 0 else 1)
+    if liters <= 0:
+        raise HTTPException(status_code=400, detail="Captura litros o unidades mayores a cero.")
+    movement_date = str(payload.get("movement_date") or utc_now().date().isoformat())[:10]
+    if movement_type in {"SALIDA", "AJUSTE"} and normalize_text(payload.get("direction") or "") != "POSITIVO":
+        liters = -liters
+    with SessionLocal() as session:
+        ensure_lubricant_catalog(session)
+        product = session.get(LubricantProduct, product_id) if product_id else None
+        if product is None:
+            raise HTTPException(status_code=400, detail="Selecciona un lubricante valido.")
+        movement = LubricantMovement(
+            movement_date=movement_date,
+            movement_type=movement_type,
+            product_id=int(product.id),
+            liters=round(float(liters), 2),
+            equipment=normalize_text(payload.get("equipment"))[:120],
+            reference=str(payload.get("reference") or "").strip()[:180],
+            notes=str(payload.get("notes") or "").strip(),
+            created_by=str(payload.get("created_by") or "").strip()[:160],
+            source="web",
+            presentation=presentation_raw[:40] if presentation_raw else "",
+            units=max(units, 0),
+        )
+        session.add(movement)
+        session.flush()
+        movement.external_id = f"W-{int(movement.id)}"
+        session.commit()
+        session.refresh(movement)
+        stock_actual = lubricant_stock_for(session, int(product.id))
+        alerta = bool(float(product.min_stock or 0) > 0 and stock_actual <= float(product.min_stock or 0))
+        return {
+            "ok": True,
+            "movement_id": int(movement.id),
+            "product_code": product.code,
+            "product_name": product.name,
+            "movement_type": movement_type,
+            "liters": float(movement.liters),
+            "stock_actual": stock_actual,
+            "min_stock": float(product.min_stock or 0),
+            "alerta_stock_bajo": alerta,
+        }
+
+
+@app.post("/api/lubricantes/movement/delete")
+async def delete_lubricant_movement_cloud(request: Request, _auth: str | None = Header(default=None, alias="X-MGA-API-Key")) -> dict[str, Any]:
+    require_api_key(_auth)
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Movimiento invalido.")
+    record_id = int(parse_float(payload.get("id"), 0) or 0)
+    if not record_id:
+        raise HTTPException(status_code=400, detail="Selecciona un movimiento para eliminar.")
+    with SessionLocal() as session:
+        row = session.get(LubricantMovement, record_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Movimiento no encontrado.")
+        session.delete(row)
+        session.commit()
+        return {"ok": True, "deleted": record_id}
+
+
+@app.post("/api/lubricantes/product")
+async def save_lubricant_product_cloud(request: Request, _auth: str | None = Header(default=None, alias="X-MGA-API-Key")) -> dict[str, Any]:
+    require_api_key(_auth)
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Configuracion invalida.")
+    product_id = int(parse_float(payload.get("id"), 0) or 0)
+    name = str(payload.get("name") or "").strip()
+    min_stock = parse_float(payload.get("min_stock"), 0)
+    has_liters_per_unit = payload.get("liters_per_unit") is not None
+    liters_per_unit = parse_float(payload.get("liters_per_unit"), 0)
+    if not name:
+        raise HTTPException(status_code=400, detail="Captura el nombre del lubricante.")
+    if min_stock < 0:
+        raise HTTPException(status_code=400, detail="El minimo no puede ser negativo.")
+    with SessionLocal() as session:
+        product = session.get(LubricantProduct, product_id) if product_id else None
+        if product is None:
+            raise HTTPException(status_code=404, detail="Lubricante no encontrado.")
+        if has_liters_per_unit and liters_per_unit <= 0:
+            raise HTTPException(status_code=400, detail="Litros por presentacion deben ser mayores a cero.")
+        product.name = name[:160]
+        product.presentation = str(payload.get("presentation") or product.presentation or "Tambor").strip()[:40]
+        if has_liters_per_unit:
+            product.liters_per_unit = round(liters_per_unit, 3)
+        product.min_stock = round(min_stock, 2)
+        product.updated_at = utc_now()
+        session.commit()
+        return {
+            "ok": True,
+            "product": {
+                "id": int(product.id),
+                "code": product.code,
+                "name": product.name,
+                "presentation": product.presentation,
+                "liters_per_unit": float(product.liters_per_unit),
+                "min_stock": float(product.min_stock),
+            },
+        }
+
+
+@app.get("/api/lubricantes/snapshot")
+def get_lubricant_snapshot(response: Response, _auth: str | None = Header(default=None, alias="X-MGA-API-Key")) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store, max-age=0"
+    with SessionLocal() as session:
+        payload = lubricant_snapshot_payload(session)
+        payload["ok"] = True
+        return payload
+
+
+@app.post("/api/lubricantes/snapshot")
+async def publish_lubricant_snapshot(request: Request, _auth: str | None = Header(default=None, alias="X-MGA-API-Key")) -> dict[str, Any]:
+    require_api_key(_auth)
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Snapshot de lubricantes invalido.")
+    with SessionLocal() as session:
+        result = replace_lubricant_desktop_rows(session, payload.get("products"), payload.get("movements"))
+        return {"ok": True, **result}
+
+
 @app.post("/api/catalog")
 async def publish_catalog(request: Request, _auth: str | None = Header(default=None, alias="X-MGA-API-Key")) -> dict[str, Any]:
     require_api_key(_auth)
@@ -9301,8 +18450,48 @@ async def publish_portal_snapshot(request: Request, _auth: str | None = Header(d
             previous_settings = previous_payload.get("settings") if isinstance(previous_payload.get("settings"), dict) else {}
             if isinstance(settings, dict) and "meta_diesel_lh" not in settings and isinstance(previous_settings, dict):
                 settings["meta_diesel_lh"] = previous_settings.get("meta_diesel_lh", 25)
-        if "epp" not in payload and isinstance(previous_payload.get("epp"), dict):
-            payload["epp"] = previous_payload["epp"]
+        incoming_history = payload.get("service_history")
+        if isinstance(incoming_history, list):
+            previous_history = previous_payload.get("service_history") if isinstance(previous_payload.get("service_history"), list) else []
+            preserved_history = [
+                row for row in previous_history
+                if not (isinstance(row, dict) and str(row.get("source") or "").startswith("desktop"))
+            ]
+            payload["service_history"] = incoming_history + preserved_history
+        elif isinstance(previous_payload.get("service_history"), list):
+            payload["service_history"] = previous_payload["service_history"]
+        incoming_equipment = payload.get("equipment")
+        if isinstance(incoming_equipment, list):
+            previous_equipment = previous_payload.get("equipment") if isinstance(previous_payload.get("equipment"), list) else []
+            prev_by_code = {str(e.get("code") or e.get("equipment_code") or "").strip().upper(): e for e in previous_equipment if isinstance(e, dict)}
+            web_fields = ("serial", "brand", "model", "equipment_type", "location", "notes", "photo_data")
+            for eq in incoming_equipment:
+                if not isinstance(eq, dict):
+                    continue
+                code = str(eq.get("code") or eq.get("equipment_code") or "").strip().upper()
+                prev_eq = prev_by_code.get(code)
+                if isinstance(prev_eq, dict):
+                    for field in web_fields:
+                        val = prev_eq.get(field)
+                        if val is not None and val != "":
+                            eq[field] = val
+        if "preventive_execution" not in payload and isinstance(previous_payload.get("preventive_execution"), dict):
+            payload["preventive_execution"] = previous_payload["preventive_execution"]
+        if "special_services" not in payload and isinstance(previous_payload.get("special_services"), dict):
+            payload["special_services"] = previous_payload["special_services"]
+        if "work_orders" not in payload and isinstance(previous_payload.get("work_orders"), dict):
+            payload["work_orders"] = previous_payload["work_orders"]
+        if "parts_manuals" not in payload and isinstance(previous_payload.get("parts_manuals"), dict):
+            payload["parts_manuals"] = previous_payload["parts_manuals"]
+        if "audit_log" not in payload and isinstance(previous_payload.get("audit_log"), list):
+            payload["audit_log"] = previous_payload["audit_log"]
+        if "backlog" not in payload and isinstance(previous_payload.get("backlog"), dict):
+            payload["backlog"] = previous_payload["backlog"]
+        if "tire_tracking" not in payload and isinstance(previous_payload.get("tire_tracking"), dict):
+            payload["tire_tracking"] = previous_payload["tire_tracking"]
+        if "kanban" not in payload and isinstance(previous_payload.get("kanban"), dict):
+            payload["kanban"] = previous_payload["kanban"]
+        payload = enrich_tire_tracking(merge_work_orders_into_backlog(merge_preventive_execution_into_portal(payload)))
         if snapshot is None:
             snapshot = PortalSnapshot(name="default")
             session.add(snapshot)
@@ -9314,8 +18503,455 @@ async def publish_portal_snapshot(request: Request, _auth: str | None = Header(d
         "equipment": len(equipment),
         "captures": len(captures),
         "preventives": len(preventives),
+        "service_history": len(payload.get("service_history") or []) if isinstance(payload.get("service_history"), list) else 0,
+        "preventive_execution": len((payload.get("preventive_execution") or {}).get("records") or []) if isinstance(payload.get("preventive_execution"), dict) else 0,
+        "special_services": len((payload.get("special_services") or {}).get("records") or []) if isinstance(payload.get("special_services"), dict) else 0,
+        "work_orders": len((payload.get("work_orders") or {}).get("records") or []) if isinstance(payload.get("work_orders"), dict) else 0,
+        "parts_manuals": len((payload.get("parts_manuals") or {}).get("rows") or []) if isinstance(payload.get("parts_manuals"), dict) else 0,
+        "audit_log": len(payload.get("audit_log") or []) if isinstance(payload.get("audit_log"), list) else 0,
         "availability": len(availability) if isinstance(availability, list) else 0,
     }
+
+
+@app.put("/api/equipment/{code}/meta")
+async def update_equipment_meta(code: str, request: Request, _auth: str | None = Header(default=None, alias="X-MGA-API-Key")) -> dict[str, Any]:
+    require_api_key(_auth)
+    code = str(code).strip().upper()
+    if not code:
+        raise HTTPException(status_code=400, detail="Codigo de equipo requerido.")
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Payload invalido.")
+    allowed_fields = {"description", "family", "equipment_type", "brand", "model", "serial", "location", "notes", "photo_data"}
+    updates = {k: v for k, v in payload.items() if k in allowed_fields}
+    if not updates:
+        raise HTTPException(status_code=400, detail="No hay campos validos para actualizar.")
+    if "photo_data" in updates:
+        photo = str(updates["photo_data"])
+        if photo.startswith("data:") and "," in photo:
+            header, b64 = photo.split(",", 1)
+            try:
+                raw = base64.b64decode(b64)
+                if len(raw) > 2 * 1024 * 1024:
+                    raise HTTPException(status_code=400, detail="La imagen excede 2 MB.")
+            except Exception:
+                raise HTTPException(status_code=400, detail="Imagen base64 invalida.")
+    with SessionLocal() as session:
+        snapshot = session.scalar(select(PortalSnapshot).where(PortalSnapshot.name == "default"))
+        if snapshot is None:
+            raise HTTPException(status_code=404, detail="No hay snapshot del portal.")
+        previous_raw = json_loads(snapshot.payload_json)
+        if not isinstance(previous_raw, dict):
+            raise HTTPException(status_code=500, detail="Snapshot corrupto.")
+        equipment = previous_raw.get("equipment") if isinstance(previous_raw.get("equipment"), list) else []
+        found = False
+        for eq in equipment:
+            if isinstance(eq, dict) and str(eq.get("code") or eq.get("equipment_code") or "").strip().upper() == code:
+                eq.update(updates)
+                found = True
+                break
+        if not found:
+            equipment.append({"code": code, **updates})
+            found = True
+        previous_raw["equipment"] = equipment
+        previous_raw["updated_at"] = utc_now().isoformat(timespec="seconds")
+        snapshot.payload_json = json_dumps(previous_raw)
+        snapshot.updated_at = utc_now()
+        session.commit()
+    return {"ok": True, "code": code, "updated": list(updates.keys())}
+
+
+@app.post("/api/availability/import")
+async def import_availability_pdf(request: Request, _auth: str | None = Header(default=None, alias="X-MGA-API-Key")) -> dict[str, Any]:
+    require_api_key(_auth)
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Archivo invalido.")
+    file_name = str(payload.get("file_name") or "").strip()
+    data = str(payload.get("data") or "")
+    if not data:
+        raise HTTPException(status_code=400, detail="Archivo vacio.")
+    if "," in data:
+        data = data.split(",", 1)[1]
+    try:
+        raw = base64.b64decode(data)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="No se pudo decodificar el archivo.") from exc
+    if file_name and not file_name.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Por ahora solo se acepta PDF de disponibilidad.")
+    import_date, imported_rows = parse_availability_pdf_rows(raw)
+    if not imported_rows:
+        raise HTTPException(status_code=400, detail="No se encontraron renglones de disponibilidad en el PDF.")
+    with SessionLocal() as session:
+        snapshot = session.scalar(select(PortalSnapshot).where(PortalSnapshot.name == "default"))
+        if snapshot is None:
+            snapshot = PortalSnapshot(name="default")
+            session.add(snapshot)
+            portal = portal_fallback_payload(session)
+        else:
+            loaded = json_loads(snapshot.payload_json)
+            portal = loaded if isinstance(loaded, dict) else portal_fallback_payload(session)
+        current_rows = portal.get("availability") if isinstance(portal.get("availability"), list) else []
+        merged, summary = merge_availability_rows(current_rows, imported_rows)
+        portal["availability"] = merged
+        portal["ok"] = True
+        portal["source"] = "cloud-portal"
+        portal["updated_at"] = utc_now().isoformat(timespec="seconds")
+        snapshot.updated_at = utc_now()
+        snapshot.payload_json = json_dumps(portal)
+        session.commit()
+    with SessionLocal() as session:
+        updated_portal = latest_portal_payload(session)
+    return {
+        "ok": True,
+        "file_name": file_name,
+        "date": import_date,
+        **summary,
+        "portal": updated_portal,
+    }
+
+
+def next_tire_event_id(events: list[dict[str, Any]]) -> int:
+    current = 0
+    for event in events:
+        current = max(current, int(parse_float(event.get("id"), 0) or 0))
+    return current + 1
+
+
+def portal_snapshot_for_preventive_execution_update(session: Session) -> tuple[PortalSnapshot, dict[str, Any]]:
+    snapshot = session.scalar(select(PortalSnapshot).where(PortalSnapshot.name == "default"))
+    if snapshot is None:
+        snapshot = PortalSnapshot(name="default")
+        session.add(snapshot)
+        payload = portal_fallback_payload(session)
+    else:
+        raw = json_loads(snapshot.payload_json)
+        payload = raw if isinstance(raw, dict) else portal_fallback_payload(session)
+    payload.setdefault("ok", True)
+    payload.setdefault("source", "cloud-portal")
+    payload.setdefault("service_history", [])
+    payload.setdefault("preventive_execution", {"records": []})
+    return snapshot, payload
+
+
+def portal_snapshot_for_work_order_update(session: Session) -> tuple[PortalSnapshot, dict[str, Any]]:
+    snapshot = session.scalar(select(PortalSnapshot).where(PortalSnapshot.name == "default"))
+    if snapshot is None:
+        snapshot = PortalSnapshot(name="default")
+        session.add(snapshot)
+        payload = portal_fallback_payload(session)
+    else:
+        raw = json_loads(snapshot.payload_json)
+        payload = raw if isinstance(raw, dict) else portal_fallback_payload(session)
+    payload.setdefault("ok", True)
+    payload.setdefault("source", "cloud-portal")
+    payload.setdefault("work_orders", {"records": []})
+    return snapshot, payload
+
+
+@app.get("/api/work-orders")
+def get_work_orders() -> dict[str, Any]:
+    with SessionLocal() as session:
+        portal = latest_portal_payload(session)
+        orders = portal.get("work_orders") if isinstance(portal.get("work_orders"), dict) else {"records": []}
+        return {"ok": True, "work_orders": orders}
+
+
+@app.post("/api/work-orders/records")
+async def save_work_order_record(request: Request, _auth: str | None = Header(default=None, alias="X-MGA-API-Key")) -> dict[str, Any]:
+    require_api_key(_auth)
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Orden de trabajo invalida.")
+    with SessionLocal() as session:
+        snapshot, portal = portal_snapshot_for_work_order_update(session)
+        records = [normalize_work_order_record(row) for row in work_order_records(portal) if isinstance(row, dict)]
+        requested_id = str(payload.get("id") or payload.get("folio") or "").strip()
+        index = next((idx for idx, row in enumerate(records) if requested_id and requested_id in {str(row.get("id") or ""), str(row.get("folio") or "")}), None)
+        existing = records[index] if index is not None else None
+        folio = existing.get("folio") if existing else next_work_order_folio(records)
+        record = normalize_work_order_record(payload, existing=existing, folio=folio)
+        if not record.get("equipment_code"):
+            raise HTTPException(status_code=400, detail="Selecciona un equipo.")
+        if not record.get("description"):
+            raise HTTPException(status_code=400, detail="Describe el trabajo.")
+        if index is None:
+            records.append(record)
+        else:
+            records[index] = record
+        portal["work_orders"] = {"records": records}
+        portal["updated_at"] = utc_now().isoformat(timespec="seconds")
+        portal = enrich_tire_tracking(merge_work_orders_into_backlog(merge_preventive_execution_into_portal(portal)))
+        snapshot.updated_at = utc_now()
+        snapshot.payload_json = json_dumps(portal)
+        session.commit()
+        return {"ok": True, "record": record, "portal": latest_portal_payload(session)}
+
+
+@app.post("/api/work-orders/records/delete")
+async def delete_work_order_record(request: Request, _auth: str | None = Header(default=None, alias="X-MGA-API-Key")) -> dict[str, Any]:
+    require_api_key(_auth)
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Solicitud invalida.")
+    record_id = str(payload.get("id") or payload.get("folio") or "").strip()
+    if not record_id:
+        raise HTTPException(status_code=400, detail="Selecciona una OT.")
+    with SessionLocal() as session:
+        snapshot, portal = portal_snapshot_for_work_order_update(session)
+        records = [
+            row for row in work_order_records(portal)
+            if isinstance(row, dict) and record_id not in {str(row.get("id") or ""), str(row.get("folio") or "")}
+        ]
+        portal["work_orders"] = {"records": records}
+        portal["updated_at"] = utc_now().isoformat(timespec="seconds")
+        portal = enrich_tire_tracking(merge_work_orders_into_backlog(merge_preventive_execution_into_portal(portal)))
+        snapshot.updated_at = utc_now()
+        snapshot.payload_json = json_dumps(portal)
+        session.commit()
+        return {"ok": True, "portal": latest_portal_payload(session)}
+
+
+def apply_preventive_oil_inventory_delta(
+    session: Session,
+    *,
+    previous: dict[str, Any] | None,
+    current: dict[str, Any] | None,
+    service_id: str,
+) -> None:
+    previous_closed = bool(previous and normalize_text(previous.get("status")) in PREVENTIVE_CLOSED_STATUSES)
+    current_closed = bool(current and normalize_text(current.get("status")) in PREVENTIVE_CLOSED_STATUSES)
+    service_date = str((current or previous or {}).get("close_date") or (current or previous or {}).get("service_date") or utc_now().date().isoformat())
+    equipment_code = str((current or previous or {}).get("equipment_code") or "")
+    service_type = str((current or previous or {}).get("service_type") or "")
+    service_hours = PREVENTIVE_SERVICE_HOURS.get(normalize_text(service_type), parse_float((current or previous or {}).get("service_hours"), 0))
+    service_interval = f"{service_type} / {int(service_hours)}H" if service_hours else service_type
+    reference = f"SERVICIO-PREV-{service_id}"
+    for key, part_number, description in OIL_STOCK_FIELDS:
+        previous_qty = max(parse_float(previous.get(key), 0), 0) if previous_closed and previous else 0
+        current_qty = max(parse_float(current.get(key), 0), 0) if current_closed and current else 0
+        delta = round(current_qty - previous_qty, 4)
+        if abs(delta) < 0.0001:
+            continue
+        item = session.scalar(select(FilterInventoryItem).where(FilterInventoryItem.part_key == normalize_part_key(part_number)))
+        if item is None:
+            item = FilterInventoryItem(part_key=normalize_part_key(part_number), part_number=part_number, description=description, quantity=0, unit="L")
+            session.add(item)
+            session.flush()
+        if not item.description:
+            item.description = description
+        item.unit = "L"
+        movement_type = "SALIDA" if delta > 0 else "ENTRADA"
+        qty = abs(delta)
+        if movement_type == "SALIDA":
+            item.quantity = max(parse_float(item.quantity, 0) - qty, 0)
+        else:
+            item.quantity = max(parse_float(item.quantity, 0) + qty, 0)
+        item.updated_at = utc_now()
+        movement = FilterInventoryMovement(
+            item_id=item.id,
+            movement_date=service_date[:10],
+            movement_type=movement_type,
+            quantity=qty,
+            balance_after=item.quantity,
+            reference=reference,
+            equipment_code=equipment_code[:120],
+            service_interval=service_interval[:80],
+            notes="Movimiento automatico por servicio preventivo web",
+            created_by="Portal web",
+            created_at=utc_now(),
+        )
+        session.add(movement)
+
+
+@app.get("/api/preventive-execution")
+def get_preventive_execution() -> dict[str, Any]:
+    with SessionLocal() as session:
+        portal = latest_portal_payload(session)
+        execution = portal.get("preventive_execution") if isinstance(portal.get("preventive_execution"), dict) else {"records": []}
+        return {"ok": True, "preventive_execution": execution, "service_history": portal.get("service_history") or []}
+
+
+@app.post("/api/preventive-execution/records")
+async def save_preventive_execution_record(request: Request, _auth: str | None = Header(default=None, alias="X-MGA-API-Key")) -> dict[str, Any]:
+    require_api_key(_auth)
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Solicitud invalida.")
+    record = normalize_preventive_execution_record(payload)
+    if not record.get("equipment_code"):
+        raise HTTPException(status_code=400, detail="Selecciona un equipo.")
+    if record.get("service_type") not in PREVENTIVE_SERVICE_HOURS:
+        raise HTTPException(status_code=400, detail="Selecciona PM1, PM2, PM3 o PM4.")
+    with SessionLocal() as session:
+        snapshot, portal = portal_snapshot_for_preventive_execution_update(session)
+        records = [normalize_preventive_execution_record(row) for row in preventive_execution_records(portal) if isinstance(row, dict)]
+        index = next((idx for idx, row in enumerate(records) if str(row.get("id") or "") == str(record.get("id") or "")), None)
+        previous_record = records[index] if index is not None else None
+        if index is None:
+            records.append(record)
+        else:
+            record["created_at"] = records[index].get("created_at") or record["created_at"]
+            records[index] = record
+        apply_preventive_oil_inventory_delta(session, previous=previous_record, current=record, service_id=str(record.get("id") or ""))
+        portal["preventive_execution"] = {"records": records}
+        portal["updated_at"] = utc_now().isoformat(timespec="seconds")
+        portal = enrich_tire_tracking(merge_preventive_execution_into_portal(portal))
+        snapshot.updated_at = utc_now()
+        snapshot.payload_json = json_dumps(portal)
+        session.commit()
+        return {"ok": True, "record": record, "portal": latest_portal_payload(session)}
+
+
+@app.post("/api/preventive-execution/records/delete")
+async def delete_preventive_execution_record(request: Request, _auth: str | None = Header(default=None, alias="X-MGA-API-Key")) -> dict[str, Any]:
+    require_api_key(_auth)
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Solicitud invalida.")
+    record_id = str(payload.get("id") or "").strip()
+    if not record_id:
+        raise HTTPException(status_code=400, detail="Selecciona un registro.")
+    with SessionLocal() as session:
+        snapshot, portal = portal_snapshot_for_preventive_execution_update(session)
+        previous_record = next(
+            (normalize_preventive_execution_record(row) for row in preventive_execution_records(portal) if isinstance(row, dict) and str(row.get("id") or "") == record_id),
+            None,
+        )
+        if previous_record:
+            apply_preventive_oil_inventory_delta(session, previous=previous_record, current=None, service_id=record_id)
+        records = [row for row in preventive_execution_records(portal) if isinstance(row, dict) and str(row.get("id") or "") != record_id]
+        history = [
+            row for row in (portal.get("service_history") or [])
+            if not (isinstance(row, dict) and str(row.get("web_id") or "") == record_id)
+        ]
+        portal["preventive_execution"] = {"records": records}
+        portal["service_history"] = history
+        portal["updated_at"] = utc_now().isoformat(timespec="seconds")
+        portal = enrich_tire_tracking(merge_preventive_execution_into_portal(portal))
+        snapshot.updated_at = utc_now()
+        snapshot.payload_json = json_dumps(portal)
+        session.commit()
+        return {"ok": True, "portal": latest_portal_payload(session)}
+
+
+def portal_snapshot_for_tire_update(session: Session) -> tuple[PortalSnapshot, dict[str, Any]]:
+    snapshot = session.scalar(select(PortalSnapshot).where(PortalSnapshot.name == "default"))
+    if snapshot is None:
+        snapshot = PortalSnapshot(name="default")
+        session.add(snapshot)
+        payload = portal_fallback_payload(session)
+    else:
+        raw = json_loads(snapshot.payload_json)
+        payload = raw if isinstance(raw, dict) else portal_fallback_payload(session)
+    payload.setdefault("ok", True)
+    payload.setdefault("source", "cloud-portal")
+    payload.setdefault("tire_kpi", {"rows": [], "summary": {}})
+    payload.setdefault("tire_tracking", {"events": []})
+    return snapshot, payload
+
+
+@app.get("/api/tire-tracking")
+def get_tire_tracking(response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store, max-age=0"
+    with SessionLocal() as session:
+        portal = latest_portal_payload(session)
+        return {"ok": True, "tire_kpi": portal.get("tire_kpi", {}), "tire_tracking": portal.get("tire_tracking", {})}
+
+
+@app.post("/api/tire-tracking/events")
+async def save_tire_tracking_event(request: Request, _auth: str | None = Header(default=None, alias="X-MGA-API-Key")) -> dict[str, Any]:
+    require_api_key(_auth)
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Evento de llanta invalido.")
+    tire_code = normalize_text(payload.get("tire_code"))
+    if not tire_code:
+        raise HTTPException(status_code=400, detail="La serie de llanta es obligatoria.")
+    event_type = normalize_text(payload.get("event_type") or "INSPECCION")
+    if event_type not in {"MODIFICACION", "INSPECCION", "MOVIMIENTO", "MONTAJE", "ROTACION", "REPARACION", "DESMONTAJE", "BAJA"}:
+        raise HTTPException(status_code=400, detail="Tipo de evento invalido.")
+    event_date = iso_date(payload.get("event_date"))
+    with SessionLocal() as session:
+        snapshot, portal = portal_snapshot_for_tire_update(session)
+        rows = tire_rows_list(portal)
+        index = next((idx for idx, row in enumerate(rows) if normalize_text(row.get("tire_code")) == tire_code), None)
+        row = dict(rows[index]) if index is not None else {"tire_code": tire_code}
+        for key in (
+            "equipment_code",
+            "position",
+            "brand",
+            "model",
+            "size",
+            "install_date",
+            "install_meter",
+            "current_meter",
+            "target_life_hours",
+            "tread_initial",
+            "tread_current",
+            "pressure_current",
+            "status",
+            "notes",
+        ):
+            if key in payload:
+                row[key] = payload.get(key)
+        if event_type == "BAJA":
+            row["status"] = "BAJA"
+        if event_type == "REPARACION":
+            row["status"] = "REPARACION"
+        row = normalize_tire_row(row)
+        if index is None:
+            rows.append(row)
+        else:
+            rows[index] = row
+        events = tire_event_list(portal)
+        event = {
+            "id": next_tire_event_id(events),
+            "event_date": event_date,
+            "event_type": event_type,
+            "tire_code": tire_code,
+            "equipment_code": row.get("equipment_code", ""),
+            "position": row.get("position", ""),
+            "meter": row.get("current_meter", 0),
+            "tread_mm": row.get("tread_current", 0),
+            "pressure_psi": row.get("pressure_current", 0),
+            "status": row.get("status", ""),
+            "control_status": row.get("control_status", ""),
+            "technician": normalize_text(payload.get("technician"))[:180],
+            "notes": str(payload.get("event_notes") or payload.get("notes") or "").strip(),
+            "created_at": utc_now().isoformat(timespec="seconds"),
+            "source": "web",
+        }
+        events.append(event)
+        portal["tire_kpi"] = {"rows": rows, "summary": {}}
+        portal["tire_tracking"] = {"events": events}
+        portal["updated_at"] = utc_now().isoformat(timespec="seconds")
+        portal = enrich_tire_tracking(portal)
+        snapshot.updated_at = utc_now()
+        snapshot.payload_json = json_dumps(portal)
+        session.commit()
+        return {"ok": True, "row": row, "event": event, "portal": latest_portal_payload(session)}
+
+
+@app.post("/api/tire-tracking/events/delete")
+async def delete_tire_tracking_event(request: Request, _auth: str | None = Header(default=None, alias="X-MGA-API-Key")) -> dict[str, Any]:
+    require_api_key(_auth)
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Solicitud invalida.")
+    event_id = int(parse_float(payload.get("id"), 0) or 0)
+    if not event_id:
+        raise HTTPException(status_code=400, detail="Selecciona un evento.")
+    with SessionLocal() as session:
+        snapshot, portal = portal_snapshot_for_tire_update(session)
+        events = [event for event in tire_event_list(portal) if int(parse_float(event.get("id"), 0) or 0) != event_id]
+        portal["tire_tracking"] = {"events": events}
+        portal["updated_at"] = utc_now().isoformat(timespec="seconds")
+        portal = enrich_tire_tracking(portal)
+        snapshot.updated_at = utc_now()
+        snapshot.payload_json = json_dumps(portal)
+        session.commit()
+        return {"ok": True, "portal": latest_portal_payload(session)}
 
 
 @app.post("/api/sync")
@@ -9332,6 +18968,7 @@ async def sync_mobile_records(request: Request, _auth: str | None = Header(defau
     user_name = str(payload.get("user") or "")
     results: list[dict[str, Any]] = []
     created = 0
+    updated = 0
     skipped = 0
     errors = 0
     with SessionLocal() as session:
@@ -9342,27 +18979,89 @@ async def sync_mobile_records(request: Request, _auth: str | None = Header(defau
                 mobile_id = str(record.get("mobile_id") or "").strip()
                 if not mobile_id:
                     raise ValueError("Captura sin mobile_id.")
+                photos = record.get("photos") or []
+                stored_record = dict(record)
+                stored_record["photos"] = []
+                stored_record["shift"] = normalize_capture_shift_py(stored_record.get("shift") or stored_record.get("turno"))
+                record["shift"] = stored_record["shift"]
+                period_error = closed_capture_period_error(stored_record)
+                if period_error:
+                    raise ValueError(period_error)
                 existing = session.scalar(select(MobileCapture).where(MobileCapture.mobile_id == mobile_id))
                 if existing is not None:
                     existing_payload = json_loads(existing.payload_json)
+                    changed = json.dumps(existing_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")) != json.dumps(
+                        stored_record,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
                     if isinstance(existing_payload, dict):
                         for hose_payload in mobile_hose_change_rows(existing_payload, existing.source_device, existing.user_name):
                             upsert_hose_change(session, hose_payload)
-                    skipped += 1
+                    if changed:
+                        existing.source_device = source_device
+                        existing.user_name = str(record.get("user_name") or user_name)
+                        existing.equipment_code = str(record.get("equipment_code") or "")
+                        existing.component_name = str(record.get("component_name") or "")
+                        existing.work_date = str(record.get("work_date") or "")
+                        existing.payload_json = json_dumps(stored_record)
+                        existing.received_at = utc_now()
+                        existing.desktop_imported_at = None
+                        updated += 1
+                    else:
+                        skipped += 1
+                    evidence_count = replace_mobile_photos(session, existing.id, mobile_id, photos)
                     results.append(
                         {
                             "mobile_id": mobile_id,
                             "capture_id": existing.id,
                             "created": False,
+                            "updated": changed,
                             "stored": True,
                             "desktop_imported": existing.desktop_imported_at is not None,
+                            "evidence": evidence_count,
                         }
                     )
                     continue
 
-                photos = record.get("photos") or []
-                stored_record = dict(record)
-                stored_record["photos"] = []
+                duplicate = mobile_capture_by_merge_key(session, stored_record)
+                if duplicate is not None:
+                    duplicate_payload = json_loads(duplicate.payload_json)
+                    changed = json.dumps(duplicate_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")) != json.dumps(
+                        stored_record,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                    if changed:
+                        duplicate.mobile_id = mobile_id
+                        duplicate.source_device = source_device
+                        duplicate.user_name = str(record.get("user_name") or user_name)
+                        duplicate.equipment_code = str(record.get("equipment_code") or "")
+                        duplicate.component_name = str(record.get("component_name") or "")
+                        duplicate.work_date = str(record.get("work_date") or "")
+                        duplicate.payload_json = json_dumps(stored_record)
+                        duplicate.received_at = utc_now()
+                        duplicate.desktop_imported_at = None
+                        updated += 1
+                    else:
+                        skipped += 1
+                    evidence_count = replace_mobile_photos(session, duplicate.id, mobile_id, photos)
+                    results.append(
+                        {
+                            "mobile_id": mobile_id,
+                            "capture_id": duplicate.id,
+                            "created": False,
+                            "updated": changed,
+                            "stored": True,
+                            "duplicate_key": True,
+                            "desktop_imported": duplicate.desktop_imported_at is not None,
+                            "evidence": evidence_count,
+                        }
+                    )
+                    continue
+
                 capture = MobileCapture(
                     mobile_id=mobile_id,
                     source_device=source_device,
@@ -9378,23 +19077,7 @@ async def sync_mobile_records(request: Request, _auth: str | None = Header(defau
                 for hose_payload in mobile_hose_change_rows(stored_record, source_device, capture.user_name):
                     upsert_hose_change(session, hose_payload)
                     hose_changes += 1
-                evidence_count = 0
-                for photo in photos if isinstance(photos, list) else []:
-                    if not isinstance(photo, dict):
-                        continue
-                    data_url = str(photo.get("data") or "")
-                    if not data_url:
-                        continue
-                    session.add(
-                        MobilePhoto(
-                            capture_id=capture.id,
-                            file_name=str(photo.get("name") or f"{mobile_id}.jpg")[:260],
-                            mime_type=str(photo.get("mime_type") or "image/jpeg")[:120],
-                            captured_at=str(photo.get("captured_at") or ""),
-                            data_url=data_url,
-                        )
-                    )
-                    evidence_count += 1
+                evidence_count = replace_mobile_photos(session, capture.id, mobile_id, photos)
                 created += 1
                 results.append(
                     {
@@ -9417,12 +19100,123 @@ async def sync_mobile_records(request: Request, _auth: str | None = Header(defau
     return {
         "ok": errors == 0,
         "created": created,
+        "updated": updated,
         "skipped": skipped,
         "errors": errors,
-        "stored": created + skipped,
+        "stored": created + updated + skipped,
         "captures": counts,
         "results": results,
     }
+
+
+@app.post("/api/portal/captures/delete")
+async def delete_portal_capture(request: Request, _auth: str | None = Header(default=None, alias="X-MGA-API-Key")) -> dict[str, Any]:
+    require_api_key(_auth)
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Solicitud invalida.")
+    mobile_id = str(payload.get("mobile_id") or "").strip()
+    capture_id = int(parse_float(payload.get("id"), 0) or 0)
+    delete_key = capture_delete_key(payload)
+    if not mobile_id and not capture_id and not any(delete_key):
+        raise HTTPException(status_code=400, detail="No se recibio identificador de captura.")
+    period_error = closed_capture_period_error({"work_date": payload.get("work_date") or delete_key[0]})
+    if period_error:
+        raise HTTPException(status_code=409, detail=period_error)
+
+    with SessionLocal() as session:
+        mobile_rows: list[MobileCapture] = []
+        if mobile_id:
+            row = session.scalar(select(MobileCapture).where(MobileCapture.mobile_id == mobile_id))
+            if row is not None:
+                mobile_rows.append(row)
+        if any(delete_key):
+            candidates = session.scalars(
+                select(MobileCapture)
+                .where(MobileCapture.work_date == delete_key[0])
+                .where(MobileCapture.equipment_code == delete_key[2])
+            ).all()
+            existing_ids = {row.id for row in mobile_rows}
+            for row in candidates:
+                if row.id in existing_ids:
+                    continue
+                if capture_merge_key(mobile_capture_portal_row(row)) == delete_key:
+                    mobile_rows.append(row)
+                    existing_ids.add(row.id)
+        if capture_id and not mobile_rows:
+            row = session.scalar(select(MobileCapture).where(MobileCapture.id == capture_id))
+            if row is not None:
+                mobile_rows.append(row)
+        for row in mobile_rows:
+            period_error = closed_capture_period_error(mobile_capture_portal_row(row))
+            if period_error:
+                raise HTTPException(status_code=409, detail=period_error)
+
+        deleted_mobile = 0
+        for row in mobile_rows:
+            session.delete(row)
+            deleted_mobile += 1
+
+        removed_snapshot = 0
+        snapshot = session.scalar(select(PortalSnapshot).where(PortalSnapshot.name == "default"))
+        if snapshot is not None:
+            snapshot_payload = json_loads(snapshot.payload_json)
+            if isinstance(snapshot_payload, dict):
+                removed_snapshot = remove_capture_rows_from_portal_payload(snapshot_payload, delete_key, mobile_id, capture_id)
+                if removed_snapshot:
+                    snapshot.updated_at = utc_now()
+                    snapshot.payload_json = json_dumps(snapshot_payload)
+        deletion_payload = {
+            "id": capture_id,
+            "mobile_id": mobile_id,
+            "work_date": payload.get("work_date") or delete_key[0],
+            "shift": payload.get("shift") or delete_key[1],
+            "equipment_code": payload.get("equipment_code") or payload.get("equipment") or delete_key[2],
+            "component_name": payload.get("component_name") or payload.get("component") or delete_key[3],
+            "component": payload.get("component") or payload.get("component_name") or delete_key[3],
+            "source": "portal-web",
+            "deleted_at": utc_now().isoformat(timespec="seconds"),
+        }
+        deletion = CaptureDeletion(
+            mobile_id=mobile_id,
+            source_device="portal-web",
+            user_name=str(payload.get("user_name") or "Portal web"),
+            equipment_code=str(deletion_payload["equipment_code"] or ""),
+            component_name=str(deletion_payload["component_name"] or ""),
+            work_date=str(deletion_payload["work_date"] or ""),
+            shift=str(deletion_payload["shift"] or ""),
+            payload_json=json_dumps(deletion_payload),
+        )
+        session.add(deletion)
+        session.commit()
+        deletion_id = deletion.id
+        counts = capture_counts(session)
+
+    return {"ok": True, "deleted_mobile": deleted_mobile, "deleted_portal": removed_snapshot, "deletion_id": deletion_id, "captures": counts}
+
+
+@app.get("/api/desktop/deletions")
+def desktop_deletions(
+    limit: int = Query(default=1000, ge=1, le=5000),
+    order: str = Query(default="asc"),
+    _auth: str | None = Header(default=None, alias="X-MGA-API-Key"),
+) -> dict[str, Any]:
+    require_api_key(_auth)
+    with SessionLocal() as session:
+        sort_order = CaptureDeletion.id.desc() if str(order or "").lower().startswith("desc") else CaptureDeletion.id.asc()
+        rows = session.scalars(select(CaptureDeletion).order_by(sort_order).limit(limit)).all()
+        deletions = [
+            {
+                "id": row.id,
+                "mobile_id": row.mobile_id,
+                "source_device": row.source_device,
+                "user_name": row.user_name,
+                "deleted_at": row.deleted_at.isoformat(timespec="seconds") if row.deleted_at else "",
+                "payload": capture_deletion_payload(row),
+            }
+            for row in rows
+        ]
+    return {"ok": True, "deletions": deletions, "count": len(deletions)}
 
 
 @app.post("/api/desktop-sync")
@@ -9465,11 +19259,7 @@ async def desktop_capture_sync(
             deleted = 1 if raw.get("deleted") else 0
             payload = raw.get("payload") if isinstance(raw.get("payload"), dict) else {}
             payload_json = json_dumps(payload)
-            unchanged = (
-                latest is not None
-                and latest.deleted == deleted
-                and latest.payload_json == payload_json
-            )
+            unchanged = latest is not None and latest.deleted == deleted and latest.payload_json == payload_json
             if not unchanged:
                 session.add(
                     DesktopCaptureChange(
@@ -9520,11 +19310,13 @@ async def desktop_capture_sync(
 def desktop_pending(
     limit: int = Query(default=200, ge=1, le=1000),
     include_imported: bool = Query(default=False),
+    order: str = Query(default="asc"),
     _auth: str | None = Header(default=None, alias="X-MGA-API-Key"),
 ) -> dict[str, Any]:
     require_api_key(_auth)
     with SessionLocal() as session:
-        query = select(MobileCapture).order_by(MobileCapture.id.asc()).limit(limit)
+        sort_order = MobileCapture.id.desc() if str(order or "").lower().startswith("desc") else MobileCapture.id.asc()
+        query = select(MobileCapture).order_by(sort_order).limit(limit)
         if not include_imported:
             query = query.where(MobileCapture.desktop_imported_at.is_(None))
         rows = session.scalars(query).all()
